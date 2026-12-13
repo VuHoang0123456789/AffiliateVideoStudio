@@ -8,7 +8,7 @@ import { CartArrowCTA } from './components/CartArrowCTA';
 
 /**
  * CODE VIDEO STUDIO — Chỉnh sửa trực tiếp code React/Remotion cho sản phẩm:
- * Sản phẩm: Tai nghe Bluetooth Chống Ồn Chủ Động ANC Pin 48H Bass Cực Căng
+ * Sản phẩm: Áo Khoác Nam
  * Mẹo: Sửa bất kỳ layout, màu sắc, hiệu ứng spring/zoom bên dưới rồi bấm Lưu (Ctrl+S)
  * để khung Remotion Player bên phải cập nhật ngay lập tức!
  */
@@ -52,16 +52,16 @@ export const DynamicUserComposition: React.FC<AffiliateVideoProps> = ({
               imageUrl={imgSrc}
               effect={scene.motion_effect}
               headline={scene.on_screen_text}
-              badgeText={scene.badge_text || "-51%"}
+              badgeText={scene.badge_text || "HOT"}
             />
 
             {/* Cảnh cuối hoặc cảnh Flash Sale: Hiện bảng giá gạch gốc + Mũi tên chỉ giỏ hàng */}
             {(scene.role === 'cta' || idx === scenes.length - 1) && (
               <>
                 <PriceDropBadge
-                  price={product.price || "289.000đ"}
-                  originalPrice={product.original_price || "590.000đ"}
-                  discountBadge={product.discount_badge || "-51%"}
+                  price={product.price || "38.000₫"}
+                  originalPrice={product.original_price || ""}
+                  discountBadge={product.discount_badge || "HOT"}
                 />
                 <CartArrowCTA text="Bấm giỏ hàng góc trái săn ngay!" />
               </>
@@ -100,7 +100,7 @@ export const DynamicUserComposition: React.FC<AffiliateVideoProps> = ({
             textOverflow: 'ellipsis',
           }}
         >
-          {product.title || "Tai nghe Bluetooth Chống Ồn Chủ Động ANC Pin 48H Bass Cực Căng"}
+          {product.title || "Áo Khoác Nam"}
         </div>
         {product.sold_count ? (
           <div

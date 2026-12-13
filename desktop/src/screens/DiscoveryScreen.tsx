@@ -2,16 +2,19 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
+  Check,
   Code2,
   Download,
   ExternalLink,
   Globe,
   KeyRound,
-  Link2,
   Loader2,
+  Plus,
   RefreshCw,
   Search,
   Sparkles,
+  Trash2,
+  X,
 } from 'lucide-react';
 import { DouyinItem, ProjectData, studioApi } from '../api/client';
 import { ProductInfo } from '../remotion/types';
@@ -21,22 +24,50 @@ interface DiscoveryScreenProps {
   onDouyinCaptured: (item: DouyinItem) => void;
 }
 
-type PlatformKey = 'tiktok' | 'shopee' | 'douyin';
+type PlatformKey = 'tiktok' | 'shopee' | 'tiki' | 'douyin';
 type AccountMode = 'no_account' | 'with_account';
 type NoAccountView = 'browser' | 'catalog';
+type TikTokPortal = 'affiliate_center' | 'google_product' | 'tiktok_video';
 
-const PLATFORM_HOME: Record<PlatformKey, string> = {
-  tiktok: 'https://www.tiktok.com/search?q=review%20san%20pham',
-  shopee: 'https://shopee.vn/',
-  douyin: 'https://www.douyin.com/',
-};
+const CHROME_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
-function buildPlatformSearchUrl(platform: PlatformKey, kw: string): string {
-  const encoded = encodeURIComponent(kw.trim());
-  if (!encoded) return PLATFORM_HOME[platform];
-  if (platform === 'shopee') return `https://shopee.vn/search?keyword=${encoded}`;
-  if (platform === 'tiktok') return `https://www.tiktok.com/search?q=${encoded}`;
-  return `https://www.douyin.com/search/${encoded}`;
+function buildPlatformSearchUrl(
+  platform: PlatformKey,
+  kw: string,
+  tiktokPortal: TikTokPortal = 'affiliate_center'
+): string {
+  const trimmed = kw.trim();
+  const encoded = encodeURIComponent(trimmed);
+
+  if (platform === 'shopee') {
+    return encoded
+      ? `https://shopee.vn/search?keyword=${encoded}`
+      : 'https://shopee.vn/';
+  }
+  if (platform === 'tiki') {
+    return encoded
+      ? `https://tiki.vn/search?q=${encoded}`
+      : 'https://tiki.vn/';
+  }
+  if (platform === 'douyin') {
+    return encoded
+      ? `https://www.douyin.com/search/${encoded}`
+      : 'https://www.douyin.com/';
+  }
+
+  // TikTok Shop on PC Vietnam:
+  // Note: tiktok.com/search on PC VN only shows user videos, NOT TikTok Shop product cards!
+  if (tiktokPortal === 'affiliate_center') {
+    return 'https://affiliate.tiktok.com/connection/product';
+  }
+  if (tiktokPortal === 'google_product') {
+    const q = encodeURIComponent(`${trimmed || 'áo khoác'} TikTok Shop giá`);
+    return `https://www.google.com/search?tbm=shop&q=${q}`;
+  }
+  return encoded
+    ? `https://www.tiktok.com/search?q=${encoded}`
+    : 'https://www.tiktok.com/explore';
 }
 
 export const DiscoveryScreen: React.FC<DiscoveryScreenProps> = ({
@@ -45,18 +76,27 @@ export const DiscoveryScreen: React.FC<DiscoveryScreenProps> = ({
 }) => {
   const isElectron = Boolean(window.electronAPI?.isElectron);
   const [platform, setPlatform] = useState<PlatformKey>('tiktok');
+  const [tiktokPortal, setTiktokPortal] = useState<TikTokPortal>('affiliate_center');
   const [accountMode, setAccountMode] = useState<AccountMode>('no_account');
   const [noAccountView, setNoAccountView] = useState<NoAccountView>(
     isElectron ? 'browser' : 'catalog'
   );
 
   const [keyword, setKeyword] = useState('');
-  const [browserUrl, setBrowserUrl] = useState(PLATFORM_HOME.tiktok);
-  const [quickUrl, setQuickUrl] = useState('');
+  const [browserUrl, setBrowserUrl] = useState(
+    buildPlatformSearchUrl('tiktok', '', 'affiliate_center')
+  );
+  const [addressInput, setAddressInput] = useState(browserUrl);
+
   const [products, setProducts] = useState<ProductInfo[]>([]);
   const [loading, setLoading] = useState(false);
   const [capturing, setCapturing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  // Draft modal before creating project so user can verify/clean images & title!
+  const [draftProduct, setDraftProduct] = useState<ProductInfo | null>(null);
+  const [draftTargetTab, setDraftTargetTab] = useState<'ai' | 'code'>('ai');
+  const [newImgInput, setNewImgInput] = useState('');
 
   const webviewRef = useRef<any>(null);
 
@@ -65,7 +105,8 @@ export const DiscoveryScreen: React.FC<DiscoveryScreenProps> = ({
     setLoading(true);
     setError(null);
     try {
-      const items = await studioApi.searchProducts(plat, kw, mode);
+      const apiPlat = plat === 'tiki' ? 'shopee' : plat;
+      const items = await studioApi.searchProducts(apiPlat, kw, mode);
       setProducts(items);
     } catch (err: any) {
       setError(err?.message || 'Lỗi tải danh sách sản phẩm');
@@ -75,18 +116,54 @@ export const DiscoveryScreen: React.FC<DiscoveryScreenProps> = ({
   };
 
   useEffect(() => {
-    setBrowserUrl(buildPlatformSearchUrl(platform, keyword));
-    if (platform !== 'douyin' && (accountMode === 'with_account' || noAccountView === 'catalog')) {
+    const nextUrl = buildPlatformSearchUrl(platform, keyword, tiktokPortal);
+    setBrowserUrl(nextUrl);
+    setAddressInput(nextUrl);
+    if (
+      platform !== 'douyin' &&
+      (accountMode === 'with_account' || noAccountView === 'catalog')
+    ) {
       loadProducts(platform, keyword, accountMode);
     }
-  }, [platform, accountMode, noAccountView]);
+  }, [platform, tiktokPortal, accountMode, noAccountView]);
+
+  // Listen to <webview> URL navigation changes so address bar always shows current page
+  useEffect(() => {
+    const wv = webviewRef.current;
+    if (!wv) return;
+    const handleNav = (e: any) => {
+      if (e?.url) setAddressInput(e.url);
+    };
+    wv.addEventListener?.('did-navigate', handleNav);
+    wv.addEventListener?.('did-navigate-in-page', handleNav);
+    return () => {
+      wv.removeEventListener?.('did-navigate', handleNav);
+      wv.removeEventListener?.('did-navigate-in-page', handleNav);
+    };
+  });
 
   const handleSearchSubmit = () => {
-    if (platform === 'douyin' || (accountMode === 'no_account' && noAccountView === 'browser')) {
-      setBrowserUrl(buildPlatformSearchUrl(platform, keyword));
+    if (
+      platform === 'douyin' ||
+      (accountMode === 'no_account' && noAccountView === 'browser')
+    ) {
+      const nextUrl = buildPlatformSearchUrl(platform, keyword, tiktokPortal);
+      setBrowserUrl(nextUrl);
+      setAddressInput(nextUrl);
+      webviewRef.current?.loadURL?.(nextUrl);
     } else {
       loadProducts(platform, keyword, accountMode);
     }
+  };
+
+  const handleNavigateAddress = () => {
+    let target = addressInput.trim();
+    if (!target) return;
+    if (!target.startsWith('http://') && !target.startsWith('https://')) {
+      target = 'https://' + target;
+    }
+    setBrowserUrl(target);
+    webviewRef.current?.loadURL?.(target);
   };
 
   const handleSelectProduct = async (prod: ProductInfo, targetTab: 'ai' | 'code') => {
@@ -102,35 +179,37 @@ export const DiscoveryScreen: React.FC<DiscoveryScreenProps> = ({
     }
   };
 
-  const handleQuickUrlAction = async () => {
-    if (!quickUrl.trim()) return;
-    setCapturing(true);
-    setError(null);
-    try {
-      if (platform === 'douyin') {
-        const dy = await studioApi.downloadDouyin(quickUrl.trim());
-        onDouyinCaptured(dy);
-      } else {
-        const prod = await studioApi.parseProductUrl(quickUrl.trim(), platform);
-        const proj = await studioApi.createProject(prod);
-        onProjectCreated(proj, 'ai');
-      }
-      setQuickUrl('');
-    } catch (err: any) {
-      setError(err?.message || 'Không xử lý được đường dẫn này');
-    } finally {
-      setCapturing(false);
-    }
+  const openManualDraft = () => {
+    setDraftTargetTab('ai');
+    setDraftProduct({
+      id: `manual_${Date.now()}`,
+      platform: platform === 'douyin' ? 'tiktok' : platform,
+      title: keyword || '',
+      price: '',
+      original_price: '',
+      discount_badge: 'HOT',
+      sold_count: '',
+      commission_rate: '',
+      affiliate_url: '',
+      source_url: '',
+      description: '',
+      highlights: [],
+      reviews: [],
+      images: [],
+    });
   };
 
   /**
-   * Safe user-triggered DOM extraction from the live embedded Electron <webview>.
-   * Reads standard visible product title, price, and images on the currently viewed page.
+   * Smart DOM extraction from the live embedded Electron <webview>.
+   * Filters out user avatars/icons/stickers, upgrades thumbnails to HD,
+   * and opens a quick review modal so user always gets clean product data!
    */
-  const handleCaptureFromEmbeddedBrowser = async (targetTab: 'ai' | 'code' | 'douyin') => {
+  const handleCaptureFromEmbeddedBrowser = async (
+    targetTab: 'ai' | 'code' | 'douyin'
+  ) => {
     const wv = webviewRef.current;
     if (!wv || typeof wv.executeJavaScript !== 'function') {
-      setError('Trình duyệt nhúng chỉ hoạt động khi chạy qua cửa sổ Electron Desktop.');
+      setError('Trình duyệt nhúng chỉ hoạt động trong cửa sổ Electron Desktop.');
       return;
     }
 
@@ -155,40 +234,90 @@ export const DiscoveryScreen: React.FC<DiscoveryScreenProps> = ({
       } else {
         const prodData = await wv.executeJavaScript(`
           (() => {
-            const getMeta = (k) => document.querySelector('meta[property="' + k + '"], meta[name="' + k + '"]')?.content || '';
-            const h1 = document.querySelector('h1')?.innerText?.trim() || '';
-            const title = h1 || getMeta('og:title') || document.title || 'Sản phẩm đã chọn';
-            const desc = getMeta('og:description') || getMeta('description') || '';
+            const url = location.href;
+            // Detect if user is accidentally still on tiktok.com video feed instead of a product page
+            const isTikTokVideoPage = /tiktok\\.com\\/(search|@[^/]+\\/video)/i.test(url);
 
-            // Find visible price text pattern (₫ or đ)
+            const getMeta = (k) => document.querySelector('meta[property="' + k + '"], meta[name="' + k + '"]')?.content || '';
+
+            // Product title selectors across Shopee, Tiki, TikTok Shop Affiliate, Lazada
+            const titleSelectors = [
+              '[data-sqe="name"]',
+              'h1[data-view-id="pdp_details_title"]',
+              '.pdp-mod-product-badge-title',
+              '[class*="product-title"]',
+              '[class*="ProductTitle"]',
+              '[class*="pdp-title"]',
+              'h1'
+            ];
+            let title = '';
+            for (const sel of titleSelectors) {
+              const el = document.querySelector(sel);
+              const txt = el?.innerText?.trim();
+              if (txt && txt.length > 4) {
+                title = txt;
+                break;
+              }
+            }
+            title = title || getMeta('og:title') || document.title || 'Sản phẩm đã chọn';
+
+            // Extract visible price
             let price = '';
-            const priceEls = Array.from(document.querySelectorAll('div, span')).slice(0, 600);
+            const priceEls = Array.from(document.querySelectorAll('[class*="price"], [class*="Price"], span, div')).slice(0, 800);
             for (const el of priceEls) {
+              if (el.children.length > 1) continue;
               const t = (el.innerText || '').trim();
-              if (t.length >= 4 && t.length <= 18 && /[0-9][0-9.,]*\\s*(₫|đ|VND)/i.test(t) && el.children.length === 0) {
+              if (t.length >= 4 && t.length <= 20 && /[0-9][0-9.,]{2,}\\s*(₫|đ|VND)/i.test(t)) {
                 price = t;
                 break;
               }
             }
 
-            const imgs = [];
-            const ogImg = getMeta('og:image');
-            if (ogImg && ogImg.startsWith('http')) imgs.push(ogImg);
-            for (const img of Array.from(document.querySelectorAll('img'))) {
-              const s = img.currentSrc || img.src || '';
-              if (s.startsWith('http') && img.naturalWidth >= 220 && !/avatar|logo|icon|svg/i.test(s)) {
-                if (!imgs.includes(s)) imgs.push(s);
-              }
-              if (imgs.length >= 8) break;
+            // Extract description / highlights
+            let desc = getMeta('og:description') || getMeta('description') || '';
+            const descEl = document.querySelector('[class*="product-detail"], [class*="description"], [data-view-id*="description"]');
+            if (descEl && descEl.innerText) {
+              const cleanDesc = descEl.innerText.replace(/\\s+/g, ' ').trim();
+              if (cleanDesc.length > 30) desc = cleanDesc.slice(0, 700);
             }
-            return { title, desc, price, imgs, url: location.href };
+
+            // Extract clean product photos (excluding avatars, live gifts, icons, logos)
+            const badPattern = /avatar|avt-|tos-alisg-avt|webcast|logo|icon|badge|emoji|sprite|svg|1x1|play-store|app-store/i;
+            const imgs = [];
+            for (const img of Array.from(document.querySelectorAll('img'))) {
+              let s = img.currentSrc || img.src || img.getAttribute('data-src') || '';
+              if (!s.startsWith('http') || badPattern.test(s)) continue;
+              const rect = img.getBoundingClientRect();
+              const w = Math.max(img.naturalWidth || 0, rect.width || 0);
+              const h = Math.max(img.naturalHeight || 0, rect.height || 0);
+              if (w < 180 || h < 180) continue;
+
+              // Upgrade Shopee _tn thumbnail to HD original
+              s = s.replace(/_tn(?=\\.|$)/, '');
+              if (!imgs.includes(s)) imgs.push(s);
+              if (imgs.length >= 10) break;
+            }
+
+            const ogImg = getMeta('og:image');
+            if (ogImg && ogImg.startsWith('http') && !badPattern.test(ogImg) && !imgs.includes(ogImg)) {
+              imgs.unshift(ogImg);
+            }
+
+            return { title, desc, price, imgs: imgs.slice(0, 8), url, isTikTokVideoPage };
           })();
         `);
 
-        const product: ProductInfo = {
+        if (prodData?.isTikTokVideoPage) {
+          setError(
+            'Lưu ý: Trang tiktok.com trên máy tính Việt Nam chỉ hiển thị VIDEO chứ không có danh sách Sản phẩm TikTok Shop! Để chọn sản phẩm thật (đủ ảnh HD + giá), hãy dùng nút [Chợ SP TikTok Affiliate Center] hoặc chuyển sang tab [Tiki / Shopee] để lấy sản phẩm cùng loại.'
+          );
+        }
+
+        setDraftTargetTab(targetTab === 'code' ? 'code' : 'ai');
+        setDraftProduct({
           id: `web_${Date.now()}`,
           platform,
-          title: prodData.title || 'Sản phẩm từ sàn',
+          title: prodData.title || '',
           price: prodData.price || '',
           original_price: '',
           discount_badge: 'HOT',
@@ -196,13 +325,11 @@ export const DiscoveryScreen: React.FC<DiscoveryScreenProps> = ({
           commission_rate: '',
           affiliate_url: '',
           source_url: prodData.url || '',
-          description: prodData.desc || prodData.title || '',
+          description: prodData.desc || '',
           highlights: [],
           reviews: [],
           images: prodData.imgs || [],
-        };
-        const proj = await studioApi.createProject(product);
-        onProjectCreated(proj, targetTab === 'code' ? 'code' : 'ai');
+        });
       }
     } catch (err: any) {
       setError(err?.message || 'Không bóc tách được trang hiện tại.');
@@ -214,21 +341,22 @@ export const DiscoveryScreen: React.FC<DiscoveryScreenProps> = ({
   return (
     <div className="flex flex-col h-full bg-slate-950">
       {/* Top Control Header */}
-      <div className="border-b border-slate-800 bg-slate-900/70 px-6 py-4 space-y-3">
+      <div className="border-b border-slate-800 bg-slate-900/70 px-6 py-3.5 space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           {/* Platform Switcher */}
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             {(
               [
                 { id: 'tiktok', label: 'TikTok Shop', badge: 'Affiliate' },
                 { id: 'shopee', label: 'Shopee', badge: 'Affiliate' },
-                { id: 'douyin', label: 'Douyin (Tham khảo & Sửa riêng)', badge: 'Độc lập' },
+                { id: 'tiki', label: 'Tiki (Tìm SP khỏi cần Login)', badge: 'Nhanh' },
+                { id: 'douyin', label: 'Douyin (Tải & Sửa riêng)', badge: 'Độc lập' },
               ] as const
             ).map((p) => (
               <button
                 key={p.id}
                 onClick={() => setPlatform(p.id)}
-                className={`px-4 py-2 rounded-xl text-sm font-bold transition flex items-center gap-2 ${
+                className={`px-3.5 py-2 rounded-xl text-xs font-bold transition flex items-center gap-1.5 ${
                   platform === p.id
                     ? 'bg-amber-500 text-slate-950 shadow-lg shadow-amber-500/20'
                     : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
@@ -248,38 +376,85 @@ export const DiscoveryScreen: React.FC<DiscoveryScreenProps> = ({
             ))}
           </div>
 
-          {/* Dual Account Mode Toggle (for Shopee & TikTok Shop) */}
-          {platform !== 'douyin' && (
-            <div className="flex items-center gap-1.5 bg-slate-950 p-1 rounded-xl border border-slate-800">
+          {/* Dual Account Mode + Manual Create */}
+          <div className="flex items-center gap-2">
+            {platform !== 'douyin' && (
+              <div className="flex items-center gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800">
+                <button
+                  onClick={() => setAccountMode('no_account')}
+                  className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition ${
+                    accountMode === 'no_account'
+                      ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <Globe className="w-3.5 h-3.5" />
+                  Không cần API
+                </button>
+                <button
+                  onClick={() => setAccountMode('with_account')}
+                  className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition ${
+                    accountMode === 'with_account'
+                      ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <KeyRound className="w-3.5 h-3.5" />
+                  Có Affiliate API
+                </button>
+              </div>
+            )}
+
+            {platform !== 'douyin' && (
               <button
-                onClick={() => setAccountMode('no_account')}
-                className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition ${
-                  accountMode === 'no_account'
-                    ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
+                onClick={openManualDraft}
+                className="bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-bold px-3 py-2 rounded-xl flex items-center gap-1"
               >
-                <Globe className="w-3.5 h-3.5" />
-                1. Không cần tài khoản API
+                <Plus className="w-3.5 h-3.5 text-amber-400" />
+                Tạo SP thủ công
               </button>
-              <button
-                onClick={() => setAccountMode('with_account')}
-                className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition ${
-                  accountMode === 'with_account'
-                    ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                <KeyRound className="w-3.5 h-3.5" />
-                2. Có tài khoản (Affiliate API)
-              </button>
-            </div>
-          )}
+            )}
+          </div>
         </div>
 
-        {/* Search Bar + Quick Sub-mode Controls */}
-        <div className="flex flex-wrap items-center gap-3">
-          <div className="flex-1 min-w-[260px] flex items-center bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 gap-2 focus-within:border-amber-500/60">
+        {/* TikTok Shop PC Portal Selector — explains why tiktok.com only shows videos! */}
+        {platform === 'tiktok' && accountMode === 'no_account' && noAccountView === 'browser' && (
+          <div className="flex flex-wrap items-center gap-2 bg-amber-500/10 border border-amber-500/30 rounded-xl px-3 py-2 text-xs">
+            <span className="text-amber-300 font-bold">
+              Nguồn tìm SP TikTok trên PC:
+            </span>
+            <button
+              onClick={() => setTiktokPortal('affiliate_center')}
+              className={`px-2.5 py-1 rounded-lg font-bold transition ${
+                tiktokPortal === 'affiliate_center'
+                  ? 'bg-amber-500 text-slate-950'
+                  : 'bg-slate-900 text-slate-300 hover:bg-slate-800'
+              }`}
+            >
+              1. Chợ SP TikTok Affiliate Center (Chuẩn nhất, cần login Creator)
+            </button>
+            <button
+              onClick={() => setTiktokPortal('google_product')}
+              className={`px-2.5 py-1 rounded-lg font-bold transition ${
+                tiktokPortal === 'google_product'
+                  ? 'bg-amber-500 text-slate-950'
+                  : 'bg-slate-900 text-slate-300 hover:bg-slate-800'
+              }`}
+            >
+              2. Google Shopping (Không cần login)
+            </button>
+            <button
+              onClick={() => setPlatform('tiki')}
+              className="px-2.5 py-1 rounded-lg font-bold bg-sky-500/20 text-sky-300 border border-sky-500/30 hover:bg-sky-500/30"
+            >
+              💡 Mẹo: Lấy ảnh & thông số SP trên Tiki/Shopee (khỏi cần login) để làm video TikTok!
+            </button>
+          </div>
+        )}
+
+        {/* Keyword Search Bar + View Toggle */}
+        <div className="flex flex-wrap items-center gap-2.5">
+          <div className="flex-1 min-w-[260px] flex items-center bg-slate-950 border border-slate-800 rounded-xl px-3 py-1.5 gap-2 focus-within:border-amber-500/60">
             <Search className="w-4 h-4 text-slate-400" />
             <input
               type="text"
@@ -288,8 +463,10 @@ export const DiscoveryScreen: React.FC<DiscoveryScreenProps> = ({
               onKeyDown={(e) => e.key === 'Enter' && handleSearchSubmit()}
               placeholder={
                 platform === 'douyin'
-                  ? 'Gõ từ khóa tìm video xu hướng trên Douyin (VD: 蓝牙耳机, 迷你榨汁机)...'
-                  : `Tìm trực tiếp sản phẩm trên ${platform === 'shopee' ? 'Shopee' : 'TikTok Shop'}...`
+                  ? 'Gõ từ khóa tìm video xu hướng trên Douyin...'
+                  : platform === 'tiktok' && tiktokPortal === 'affiliate_center'
+                  ? 'Tìm trực tiếp trong ô tìm kiếm của trang TikTok Affiliate Center bên dưới...'
+                  : 'Nhập tên sản phẩm (VD: áo khoác, tai nghe bluetooth, máy xay)...'
               }
               className="flex-1 bg-transparent text-sm text-slate-100 outline-none placeholder:text-slate-500"
             />
@@ -297,7 +474,7 @@ export const DiscoveryScreen: React.FC<DiscoveryScreenProps> = ({
               onClick={handleSearchSubmit}
               className="bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold px-3.5 py-1.5 rounded-lg transition"
             >
-              Tìm ngay
+              Tìm kiếm
             </button>
           </div>
 
@@ -321,88 +498,73 @@ export const DiscoveryScreen: React.FC<DiscoveryScreenProps> = ({
                     : 'text-slate-400 hover:text-slate-200'
                 }`}
               >
-                Kệ SP mẫu test nhanh
+                Kệ SP mẫu có sẵn
               </button>
             </div>
           )}
-
-          {/* Optional Direct Link Quick Capture */}
-          <div className="flex items-center bg-slate-950 border border-slate-800 rounded-xl px-2.5 py-1.5 gap-2 w-80">
-            <Link2 className="w-4 h-4 text-slate-500 shrink-0" />
-            <input
-              type="text"
-              value={quickUrl}
-              onChange={(e) => setQuickUrl(e.target.value)}
-              onKeyDown={(e) => e.key === 'Enter' && handleQuickUrlAction()}
-              placeholder={
-                platform === 'douyin' ? 'Hoặc dán nhanh link Douyin...' : 'Hoặc dán nhanh URL SP...'
-              }
-              className="flex-1 bg-transparent text-xs text-slate-200 outline-none placeholder:text-slate-500"
-            />
-            <button
-              onClick={handleQuickUrlAction}
-              disabled={capturing || !quickUrl.trim()}
-              className="text-xs font-bold text-amber-400 hover:text-amber-300 disabled:opacity-40 px-2 py-1"
-            >
-              Lấy
-            </button>
-          </div>
         </div>
 
         {error && (
-          <div className="bg-red-500/10 border border-red-500/40 text-red-300 text-xs px-3.5 py-2.5 rounded-xl">
-            {error}
+          <div className="bg-amber-500/10 border border-amber-500/40 text-amber-200 text-xs px-3.5 py-2 rounded-xl flex items-center justify-between gap-2">
+            <span>{error}</span>
+            <button onClick={() => setError(null)} className="text-slate-400 hover:text-white">
+              <X className="w-4 h-4" />
+            </button>
           </div>
         )}
       </div>
 
-      {/* Main Content Body: either Embedded Electron Browser OR Product Grid */}
-      {platform === 'douyin' || (accountMode === 'no_account' && noAccountView === 'browser') ? (
+      {/* Main Content Body */}
+      {platform === 'douyin' ||
+      (accountMode === 'no_account' && noAccountView === 'browser') ? (
         <div className="flex-1 flex flex-col min-h-0">
-          {/* Embedded Browser Action Bar */}
-          <div className="bg-slate-900 border-b border-slate-800 px-4 py-2 flex items-center justify-between gap-3">
-            <div className="flex items-center gap-1.5">
-              <button
-                onClick={() => webviewRef.current?.goBack?.()}
-                className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300"
-                title="Quay lại"
-              >
-                <ArrowLeft className="w-4 h-4" />
-              </button>
-              <button
-                onClick={() => webviewRef.current?.goForward?.()}
-                className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300"
-                title="Tiến tới"
-              >
-                <ArrowRight className="w-4 h-4" />
-              </button>
-              <button
-                onClick={() => webviewRef.current?.reload?.()}
-                className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300"
-                title="Tải lại"
-              >
-                <RefreshCw className="w-4 h-4" />
-              </button>
-              <span className="text-xs text-slate-400 ml-2 truncate max-w-md">
-                {platform === 'douyin'
-                  ? 'Mở video Douyin bất kỳ bên dưới rồi bấm [Tải & Chỉnh sửa Video đang mở]'
-                  : 'Mở chi tiết 1 sản phẩm bên dưới rồi bấm [Chọn Sản phẩm đang mở → Làm Video]'}
-              </span>
-            </div>
+          {/* Embedded Browser Navigation + Live URL Bar + Capture Action */}
+          <div className="bg-slate-900 border-b border-slate-800 px-4 py-2 flex items-center gap-2">
+            <button
+              onClick={() => webviewRef.current?.goBack?.()}
+              className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300"
+              title="Quay lại"
+            >
+              <ArrowLeft className="w-4 h-4" />
+            </button>
+            <button
+              onClick={() => webviewRef.current?.goForward?.()}
+              className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300"
+              title="Tiến tới"
+            >
+              <ArrowRight className="w-4 h-4" />
+            </button>
+            <button
+              onClick={() => webviewRef.current?.reload?.()}
+              className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300"
+              title="Tải lại"
+            >
+              <RefreshCw className="w-4 h-4" />
+            </button>
 
-            <div className="flex items-center gap-2">
+            {/* Editable Address Bar */}
+            <input
+              type="text"
+              value={addressInput}
+              onChange={(e) => setAddressInput(e.target.value)}
+              onKeyDown={(e) => e.key === 'Enter' && handleNavigateAddress()}
+              className="flex-1 bg-slate-950 border border-slate-800 rounded-lg px-3 py-1.5 text-xs text-slate-300 outline-none focus:border-amber-500/50"
+              placeholder="Nhập hoặc dán URL sản phẩm bất kỳ vào đây rồi nhấn Enter..."
+            />
+
+            <div className="flex items-center gap-2 shrink-0">
               {platform === 'douyin' ? (
                 <button
                   onClick={() => handleCaptureFromEmbeddedBrowser('douyin')}
                   disabled={capturing}
-                  className="bg-rose-500 hover:bg-rose-400 text-white text-xs font-extrabold px-4 py-2 rounded-xl flex items-center gap-2 shadow-lg shadow-rose-500/20 disabled:opacity-50"
+                  className="bg-rose-500 hover:bg-rose-400 text-white text-xs font-extrabold px-4 py-2 rounded-xl flex items-center gap-1.5 shadow-lg shadow-rose-500/20 disabled:opacity-50"
                 >
                   {capturing ? (
                     <Loader2 className="w-4 h-4 animate-spin" />
                   ) : (
                     <Download className="w-4 h-4" />
                   )}
-                  Tải & Chỉnh sửa Video Douyin đang mở
+                  Tải & Sửa Video Douyin đang mở
                 </button>
               ) : (
                 <>
@@ -424,50 +586,40 @@ export const DiscoveryScreen: React.FC<DiscoveryScreenProps> = ({
                     className="bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-extrabold px-3.5 py-2 rounded-xl flex items-center gap-1.5 disabled:opacity-50"
                   >
                     <Code2 className="w-4 h-4" />
-                    Code Video từ SP này
+                    Code Video
                   </button>
                 </>
               )}
             </div>
           </div>
 
-          {/* Electron Webview or Web Fallback Notice */}
           <div className="flex-1 bg-slate-950 relative">
             {isElectron ? (
               React.createElement('webview', {
                 ref: webviewRef,
                 src: browserUrl,
+                useragent: CHROME_UA,
                 partition: 'persist:marketplace_session',
-                allowpopups: 'true',
                 style: { width: '100%', height: '100%' },
               })
             ) : (
               <div className="h-full flex flex-col items-center justify-center text-center p-8 max-w-lg mx-auto space-y-3">
                 <ExternalLink className="w-10 h-10 text-amber-400" />
                 <h3 className="text-base font-bold text-slate-100">
-                  Khung trình duyệt sàn trực tiếp chạy trong vỏ Electron Desktop
+                  Khung trình duyệt sàn trực tiếp chạy trong cửa sổ Electron
                 </h3>
-                <p className="text-xs text-slate-400 leading-relaxed">
-                  Bạn đang mở giao diện trên trình duyệt thường nên thẻ{' '}
-                  <code>&lt;webview&gt;</code> bị ẩn. Hãy chạy bằng lệnh{' '}
-                  <code>start_studio.ps1</code> (Electron) để duyệt trực tiếp Shopee /
-                  TikTok / Douyin ngay tại đây, hoặc chuyển sang tab{' '}
-                  <b>Kệ SP mẫu test nhanh</b> ở góc trên để tạo video ngay!
-                </p>
-                {platform !== 'douyin' && (
-                  <button
-                    onClick={() => setNoAccountView('catalog')}
-                    className="bg-amber-500 text-slate-950 font-bold text-xs px-4 py-2.5 rounded-xl"
-                  >
-                    Mở Kệ SP mẫu để test luồng tạo Video ngay
-                  </button>
-                )}
+                <button
+                  onClick={() => setNoAccountView('catalog')}
+                  className="bg-amber-500 text-slate-950 font-bold text-xs px-4 py-2.5 rounded-xl"
+                >
+                  Mở Kệ SP mẫu có sẵn
+                </button>
               </div>
             )}
           </div>
         </div>
       ) : (
-        /* Product Card Grid (Official Affiliate API Mode OR Starter Catalog Mode) */
+        /* Product Grid */
         <div className="flex-1 overflow-y-auto p-6">
           {loading ? (
             <div className="h-64 flex items-center justify-center gap-2 text-slate-400 text-sm">
@@ -544,6 +696,179 @@ export const DiscoveryScreen: React.FC<DiscoveryScreenProps> = ({
               ))}
             </div>
           )}
+        </div>
+      )}
+
+      {/* Product Confirmation & Cleanup Modal before creating Project */}
+      {draftProduct && (
+        <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
+          <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-2xl p-6 space-y-4 max-h-[90vh] overflow-y-auto shadow-2xl">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-extrabold text-slate-100">
+                Kiểm tra & Chỉnh nhanh thông tin sản phẩm vừa bắt
+              </h3>
+              <button
+                onClick={() => setDraftProduct(null)}
+                className="text-slate-400 hover:text-white"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="space-y-3 text-xs">
+              <div>
+                <label className="text-slate-400 block mb-1">Tên sản phẩm *</label>
+                <input
+                  type="text"
+                  value={draftProduct.title}
+                  onChange={(e) =>
+                    setDraftProduct({ ...draftProduct, title: e.target.value })
+                  }
+                  placeholder="VD: Áo khoác gió 2 lớp chống nước trượt mưa Unisex..."
+                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm text-slate-100 font-semibold outline-none focus:border-amber-500"
+                />
+              </div>
+
+              <div className="grid grid-cols-3 gap-3">
+                <div>
+                  <label className="text-slate-400 block mb-1">Giá bán ưu đãi</label>
+                  <input
+                    type="text"
+                    value={draftProduct.price}
+                    onChange={(e) =>
+                      setDraftProduct({ ...draftProduct, price: e.target.value })
+                    }
+                    placeholder="VD: 199.000đ"
+                    className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-slate-100 outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="text-slate-400 block mb-1">Giá gốc gạch chéo</label>
+                  <input
+                    type="text"
+                    value={draftProduct.original_price}
+                    onChange={(e) =>
+                      setDraftProduct({
+                        ...draftProduct,
+                        original_price: e.target.value,
+                      })
+                    }
+                    placeholder="VD: 350.000đ"
+                    className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-slate-100 outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="text-slate-400 block mb-1">Nhãn giảm giá</label>
+                  <input
+                    type="text"
+                    value={draftProduct.discount_badge}
+                    onChange={(e) =>
+                      setDraftProduct({
+                        ...draftProduct,
+                        discount_badge: e.target.value,
+                      })
+                    }
+                    placeholder="VD: -45%"
+                    className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-slate-100 outline-none"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="text-slate-400 block mb-1">
+                  Mô tả / Điểm nổi bật (AI sẽ dựa vào đây để viết kịch bản):
+                </label>
+                <textarea
+                  rows={3}
+                  value={draftProduct.description}
+                  onChange={(e) =>
+                    setDraftProduct({ ...draftProduct, description: e.target.value })
+                  }
+                  placeholder="Nhập vài điểm mạnh của sản phẩm (chất liệu, công dụng, ưu đãi)..."
+                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-slate-100 outline-none"
+                />
+              </div>
+
+              {/* Image Gallery Picker */}
+              <div>
+                <label className="text-slate-400 block mb-1.5">
+                  Ảnh sản phẩm đã bắt ({draftProduct.images.length} ảnh — bấm thùng rác để bỏ ảnh thừa):
+                </label>
+                <div className="grid grid-cols-4 sm:grid-cols-6 gap-2 mb-2">
+                  {draftProduct.images.map((imgUrl, idx) => (
+                    <div
+                      key={`${imgUrl}-${idx}`}
+                      className="relative aspect-square rounded-xl overflow-hidden border border-slate-700 group"
+                    >
+                      <img
+                        src={imgUrl}
+                        alt=""
+                        className="w-full h-full object-cover"
+                      />
+                      <button
+                        onClick={() =>
+                          setDraftProduct({
+                            ...draftProduct,
+                            images: draftProduct.images.filter((_, i) => i !== idx),
+                          })
+                        }
+                        className="absolute top-1 right-1 bg-red-600/90 text-white p-1 rounded-lg opacity-0 group-hover:opacity-100 transition"
+                        title="Xóa ảnh này"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={newImgInput}
+                    onChange={(e) => setNewImgInput(e.target.value)}
+                    placeholder="Dán thêm link ảnh sản phẩm (https://...) nếu muốn..."
+                    className="flex-1 bg-slate-950 border border-slate-800 rounded-xl px-3 py-1.5 text-slate-200 outline-none"
+                  />
+                  <button
+                    onClick={() => {
+                      if (newImgInput.trim()) {
+                        setDraftProduct({
+                          ...draftProduct,
+                          images: [...draftProduct.images, newImgInput.trim()],
+                        });
+                        setNewImgInput('');
+                      }
+                    }}
+                    className="bg-slate-800 hover:bg-slate-700 text-amber-400 font-bold px-3 py-1.5 rounded-xl"
+                  >
+                    + Thêm ảnh
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-slate-800">
+              <button
+                onClick={() => setDraftProduct(null)}
+                className="px-4 py-2 rounded-xl text-xs font-bold text-slate-400 hover:text-white"
+              >
+                Hủy
+              </button>
+              <button
+                onClick={async () => {
+                  const target = draftTargetTab;
+                  const item = draftProduct;
+                  setDraftProduct(null);
+                  await handleSelectProduct(item, target);
+                }}
+                disabled={!draftProduct.title.trim() || capturing}
+                className="bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold text-xs px-5 py-2.5 rounded-xl flex items-center gap-1.5 disabled:opacity-40"
+              >
+                <Check className="w-4 h-4" />
+                Xác nhận & Tạo Project ({draftTargetTab === 'code' ? 'Code Video' : 'AI Kịch bản'})
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>
