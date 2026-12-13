@@ -1,0 +1,25 @@
+# Python Backend
+backend/.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+backend/_smoke_input.mp4
+
+# Desktop / Node / Electron / Remotion
+desktop/node_modules/
+desktop/dist/
+desktop/release/
+.remotion/
+npm-debug.log*
+
+# Local runtime workspace (contains local API keys in settings.json & media outputs)
+workspace/*
+!workspace/.gitkeep
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.env
+.env.*
