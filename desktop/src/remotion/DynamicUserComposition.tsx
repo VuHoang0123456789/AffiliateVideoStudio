@@ -8,7 +8,7 @@ import { CartArrowCTA } from './components/CartArrowCTA';
 
 /**
  * CODE VIDEO STUDIO — Chỉnh sửa trực tiếp code React/Remotion cho sản phẩm:
- * Sản phẩm: Áo Khoác Nam
+ * Sản phẩm: ÁO KHOÁC NỈ NAM FORM RỘNG CÚC BẤM CÓ TÚI TRONG PHONG CÁCH HÀN
  * Mẹo: Sửa bất kỳ layout, màu sắc, hiệu ứng spring/zoom bên dưới rồi bấm Lưu (Ctrl+S)
  * để khung Remotion Player bên phải cập nhật ngay lập tức!
  */
@@ -59,7 +59,7 @@ export const DynamicUserComposition: React.FC<AffiliateVideoProps> = ({
             {(scene.role === 'cta' || idx === scenes.length - 1) && (
               <>
                 <PriceDropBadge
-                  price={product.price || "38.000₫"}
+                  price={product.price || "129.000₫"}
                   originalPrice={product.original_price || ""}
                   discountBadge={product.discount_badge || "HOT"}
                 />
@@ -100,7 +100,7 @@ export const DynamicUserComposition: React.FC<AffiliateVideoProps> = ({
             textOverflow: 'ellipsis',
           }}
         >
-          {product.title || "Áo Khoác Nam"}
+          {product.title || "ÁO KHOÁC NỈ NAM FORM RỘNG CÚC BẤM CÓ TÚI TRONG PHONG CÁCH HÀN"}
         </div>
         {product.sold_count ? (
           <div
