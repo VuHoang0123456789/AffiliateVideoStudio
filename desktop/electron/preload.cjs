@@ -4,4 +4,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
   isElectron: true,
   openInExplorer: (targetPath) => ipcRenderer.invoke('studio:open-explorer', targetPath),
   openInVSCode: (targetPath) => ipcRenderer.invoke('studio:open-vscode', targetPath),
+  fetchVideo: (url) => ipcRenderer.invoke('studio:fetch-video', url),
+  getDouyinCookies: () => ipcRenderer.invoke('studio:get-douyin-cookies'),
 });

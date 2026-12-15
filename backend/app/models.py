@@ -95,6 +95,7 @@ class SaveCodeRequest(BaseModel):
 class DouyinDownloadRequest(BaseModel):
     url: str
     title_hint: str = ""
+    cookies: str = ""  # Netscape cookie file text from the embedded browser session
 
 
 class DouyinItem(BaseModel):

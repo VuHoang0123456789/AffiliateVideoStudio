@@ -77,6 +77,8 @@ declare global {
       isElectron: boolean;
       openInExplorer: (path: string) => Promise<boolean>;
       openInVSCode: (path: string) => Promise<boolean>;
+      fetchVideo?: (url: string) => Promise<Uint8Array>;
+      getDouyinCookies?: () => Promise<string>;
     };
   }
 }
@@ -164,14 +166,15 @@ export const studioApi = {
     ),
 
   listDouyin: () => apiFetch<DouyinItem[]>('/api/douyin'),
-  downloadDouyin: (url: string, title_hint = '') =>
+  downloadDouyin: (url: string, title_hint = '', cookies = '') =>
     apiFetch<DouyinItem>('/api/douyin/download', {
       method: 'POST',
-      body: JSON.stringify({ url, title_hint }),
+      body: JSON.stringify({ url, title_hint, cookies }),
     }),
-  uploadDouyinFile: (file: File) => {
+  uploadDouyinFile: (file: File, sourceUrl = '') => {
     const fd = new FormData();
     fd.append('file', file);
+    if (sourceUrl) fd.append('source_url', sourceUrl);
     return apiFetch<DouyinItem>('/api/douyin/upload', {
       method: 'POST',
       body: fd,

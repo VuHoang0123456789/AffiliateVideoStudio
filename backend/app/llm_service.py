@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import random
 import re
 from typing import Any, Dict, List
 
@@ -14,6 +15,10 @@ HOOK_STYLE_LABELS = {
     "top_3_reasons": "Top 3 điểm ăn tiền khiến sản phẩm cháy hàng",
     "flash_sale": "Săn Deal hời / So sánh giá gốc vs giá Flash Sale",
     "honest_review": "Review trải nghiệm thực tế chân thật, không tâng bốc ảo",
+    "storytelling": "Kể một câu chuyện đời thường ngắn, sản phẩm xuất hiện như lời giải",
+    "unboxing": "Đập hộp: cảm giác lần đầu mở hàng, soi chi tiết từng phần",
+    "comparison": "So sánh trước/sau hoặc so với loại thường, nêu rõ khác biệt",
+    "gift_idea": "Gợi ý quà tặng: hợp tặng ai, dịp nào, vì sao người nhận sẽ thích",
 }
 
 
@@ -135,97 +140,178 @@ def _generate_smart_fallback_script(
     product: ProductItem,
     hook_style: str,
     target_duration_sec: int,
+    custom_angle: str = "",
+    avoid_first_narration: str = "",
 ) -> VideoScript:
-    """Zero-token instant Vietnamese Affiliate script builder when no API key is configured yet."""
+    """Zero-token Vietnamese Affiliate script builder when no API key is configured yet.
+
+    Each call picks random phrasings, scene order and motion effects, so pressing
+    "Viết lại kịch bản" gives a visibly different script every time.
+    """
+    for _ in range(6):
+        script = _build_random_template_script(product, hook_style, target_duration_sec, custom_angle)
+        if not avoid_first_narration or script.scenes[0].narration != avoid_first_narration:
+            return script
+    return script
+
+
+def _build_random_template_script(
+    product: ProductItem,
+    hook_style: str,
+    target_duration_sec: int,
+    custom_angle: str,
+) -> VideoScript:
+    rnd = random.Random()
     img_n = max(1, len(product.images))
     short_name = " ".join(product.title.split()[:7])
-    usp1 = (
-        product.highlights[0]
-        if len(product.highlights) > 0
-        else (product.description[:95] or f"Thiết kế tối ưu, tiện lợi hàng ngày của {short_name}")
-    )
-    usp2 = (
-        product.highlights[1]
-        if len(product.highlights) > 1
-        else "Độ hoàn thiện cực tốt trong tầm giá, dùng bền bỉ mỗi ngày"
-    )
-    review_line = (
-        product.reviews[0]
-        if product.reviews
-        else f"Hàng ngàn người mua đánh giá 5 sao về chất lượng thực tế"
-    )
-    price_phrase = f"chỉ còn {product.price}" if product.price else "đang có voucher giảm sâu"
+    price = product.price
+    price_phrase = f"chỉ còn {price}" if price else "đang có voucher giảm sâu"
 
-    if hook_style == "flash_sale":
-        hook_narration = f"Khoan lướt! Ai đang định mua {short_name} giá gốc thì dừng lại ngay kẻo tiếc hùi hụi nha."
-        title_hook = f"SĂN DEAL {product.discount_badge or 'GIÁ HỜI'}"
-    elif hook_style == "top_3_reasons":
-        hook_narration = f"Ba lý do khiến mẫu {short_name} này liên tục cháy hàng trên TikTok Shop tuần qua."
-        title_hook = "3 ĐIỂM ĐÁNG TIỀN NHẤT"
-    else:
-        hook_narration = f"Thật sự bất ngờ luôn mọi người ơi, tầm giá này mà tìm được mẫu {short_name} xịn cỡ này."
-        title_hook = "ĐỪNG MUA NẾU CHƯA XEM!"
+    highlights = [h.strip().rstrip(".") for h in product.highlights if h.strip()]
+    if not highlights and product.description:
+        parts = [x.strip() for x in re.split(r"[.,;\n]", product.description) if len(x.strip()) > 12]
+        highlights = parts[:3]
+    defaults = [
+        f"thiết kế gọn gàng, dùng tiện mỗi ngày",
+        "độ hoàn thiện rất ổn so với tầm giá",
+        "dùng lâu vẫn bền, không lo hỏng vặt",
+    ]
+    while len(highlights) < 2:
+        highlights.append(defaults[len(highlights)])
+    rnd.shuffle(highlights)
+    usp1, usp2 = highlights[0], highlights[1]
+
+    review_line = (
+        rnd.choice(product.reviews).strip().rstrip(".")
+        if product.reviews
+        else rnd.choice([
+            "hàng giống hình, dùng thích hơn mong đợi",
+            "giao nhanh, đóng gói kỹ, chất lượng đúng như mô tả",
+            "mua lần hai rồi vẫn thấy đáng tiền",
+        ])
+    )
+
+    hooks = {
+        "flash_sale": [
+            (f"Khoan lướt! Ai đang định mua {short_name} giá gốc thì dừng lại ngay kẻo tiếc nha.", f"SĂN DEAL {product.discount_badge or 'GIÁ HỜI'}"),
+            (f"Deal này mà bỏ lỡ là tiếc lắm: {short_name} đang giảm sâu chưa từng thấy.", "GIÁ ĐANG RẺ BẤT NGỜ"),
+            (f"Mình vừa săn được {short_name} rẻ hơn hẳn ngày thường, chia sẻ liền cho mọi người.", "DEAL HỜI HÔM NAY"),
+        ],
+        "top_3_reasons": [
+            (f"Ba lý do khiến mẫu {short_name} này bán chạy trên TikTok Shop dạo gần đây.", "3 ĐIỂM ĐÁNG TIỀN NHẤT"),
+            (f"Nếu đang phân vân {short_name}, nghe mình nói ba điểm này trước đã.", "3 LÝ DO NÊN MUA"),
+            (f"Dùng {short_name} một thời gian, đây là ba thứ làm mình ưng nhất.", "TOP 3 ĐIỂM CỘNG"),
+        ],
+        "honest_review": [
+            (f"Review thật lòng {short_name} sau một tuần dùng, có cả điểm cộng lẫn điểm cần biết.", "REVIEW THẬT LÒNG"),
+            (f"Không quảng cáo quá lời, mình nói thẳng {short_name} dùng ra sao.", "NÓI THẬT, KHÔNG TÂNG BỐC"),
+            (f"Mua {short_name} bằng tiền túi, đây là cảm nhận thật của mình.", "TRẢI NGHIỆM THỰC TẾ"),
+        ],
+        "pain_solution": [
+            (f"Thật sự bất ngờ luôn mọi người ơi, tầm giá này mà tìm được mẫu {short_name} xịn cỡ này.", "ĐỪNG MUA NẾU CHƯA XEM!"),
+            (f"Bạn từng khó chịu vì đồ dùng nhanh hỏng, khó dùng? Mình đã đổi sang {short_name}.", "HẾT LO CHUYỆN NÀY"),
+            (f"Trước đây mình loay hoay mãi, cho tới khi thử {short_name}.", "GIẢI PHÁP MÌNH TÌM ĐƯỢC"),
+            (f"Ai cũng từng gặp cảnh này, và {short_name} là thứ giúp mình xử lý gọn gàng.", "VẤN ĐỀ AI CŨNG GẶP"),
+            (f"Đừng chịu khổ thêm nữa, thử {short_name} đi rồi sẽ hiểu vì sao mình mê.", "THỬ LÀ MÊ"),
+        ],
+        "storytelling": [
+            (f"Hôm trước đứa bạn qua nhà, thấy {short_name} là hỏi mua ở đâu liền.", "BẠN MÌNH HỎI MUA LIỀN"),
+            (f"Chuyện là sáng nào mình cũng vội, cho tới khi có {short_name}.", "CHUYỆN BUỔI SÁNG CỦA MÌNH"),
+            (f"Mẹ mình vốn khó tính, vậy mà dùng {short_name} xong lại khen nức nở.", "MẸ MÌNH CŨNG KHEN"),
+        ],
+        "unboxing": [
+            (f"Cùng mình đập hộp {short_name} vừa về nè, mở ra là thấy khác liền.", "ĐẬP HỘP CÙNG MÌNH"),
+            (f"Hàng về rồi! Mở hộp {short_name} xem có giống hình không nha.", "HÀNG VỀ RỒI!"),
+            (f"Lần đầu cầm {short_name} trên tay, cảm giác đầu tiên là chắc chắn hơn mình nghĩ.", "CẢM NHẬN ĐẦU TIÊN"),
+        ],
+        "comparison": [
+            (f"Cùng tầm tiền, nhưng {short_name} khác loại thường ở mấy điểm này.", "KHÁC BIỆT RÕ RÀNG"),
+            (f"Trước và sau khi dùng {short_name}, nhìn là thấy khác liền.", "TRƯỚC VS SAU"),
+            (f"Mình đã thử loại rẻ hơn rồi, và đây là lý do mình quay lại với {short_name}.", "SO SÁNH THẬT"),
+        ],
+        "gift_idea": [
+            (f"Đang bí quà tặng? {short_name} là lựa chọn vừa xinh vừa dùng được thật.", "BÍ QUÀ? XEM NGAY"),
+            (f"Tặng {short_name} cho người thương, đảm bảo được khen tinh tế.", "QUÀ TẶNG TINH TẾ"),
+            (f"Sinh nhật, lễ tết hay tặng sếp, {short_name} đều hợp cả.", "GỢI Ý QUÀ TẶNG"),
+        ],
+    }
+    hook_narration, title_hook = rnd.choice(hooks.get(hook_style, hooks["pain_solution"]))
+
+    feature_intros_1 = ["Điểm ăn tiền đầu tiên:", "Đầu tiên phải kể tới", "Cái mình thích nhất là", "Điểm cộng lớn nhất:", "Nói ngắn gọn thì", "Dùng thử mới thấy", "Ấn tượng đầu tiên là"]
+    feature_intros_2 = ["Chưa hết đâu,", "Thêm một điểm nữa,", "Ngoài ra,", "Điểm mình cũng rất ưng là", "Một cái hay nữa là", "Đặc biệt,", "Bonus thêm,"]
+    feature_texts_1 = ["Tính năng vượt trội", "Điểm cộng số 1", "Ưng nhất ở đây", "Đáng tiền thật sự"]
+    feature_texts_2 = ["Trải nghiệm mượt mà", "Dùng là thấy khác", "Điểm cộng số 2", "Tiện hơn mong đợi"]
+    proof_intros = ["Khách nhận hàng đều khen:", "Đọc đánh giá thì thấy nhiều người nói", "Người mua trước để lại nhận xét:", "Không chỉ mình mình thấy vậy, khách khác cũng bảo", "Lướt phần đánh giá là gặp ngay câu", "Có bạn mua rồi còn nhắn mình là"]
+    proof_texts = [product.sold_count or "Đánh giá 5⭐ thực tế", "Khách thật nói gì?", "Đánh giá thật từ người mua"]
+    ctas = [
+        f"Hôm nay {price_phrase}, mình gắn sẵn ở giỏ hàng góc trái, bấm kiểm tra voucher ngay trước khi về giá cũ nhé!",
+        f"Link mình để ở giỏ hàng góc trái, {price_phrase}, ai cần thì lấy sớm kẻo hết mã giảm giá.",
+        f"Muốn thử thì bấm giỏ hàng góc trái nha, {price_phrase}, nhớ áp thêm voucher cho rẻ hơn.",
+        f"Mình để link ngay giỏ hàng góc trái rồi đó, {price_phrase}, đặt sớm để nhận hàng sớm nha.",
+        f"Thấy hợp thì đừng chần chừ, {price_phrase}, bấm giỏ hàng góc trái là xong.",
+        f"Giá này không biết giữ được bao lâu đâu, {price_phrase}, giỏ hàng góc trái nhé mọi người.",
+    ]
+    cta_texts = [f"Săn ngay {price or 'ưu đãi'} tại Giỏ Hàng!", "Bấm giỏ hàng góc trái 👈", f"Chỉ {price}" if price else "Ưu đãi có hạn"]
+
+    motions = ["zoom_in", "float_spring", "pan_up", "split_card"]
+    rnd.shuffle(motions)
+
+    feature1 = ScriptScene(
+        scene_id=0, role="feature",
+        narration=f"{rnd.choice(feature_intros_1)} {usp1}.",
+        on_screen_text=rnd.choice(feature_texts_1),
+        badge_text=rnd.choice(["ĐIỂM CỘNG #1", "ĐÁNG TIỀN", "ƯNG NHẤT"]),
+        image_index=1 % img_n, motion_effect=motions[0], duration_sec=round(rnd.uniform(4.8, 5.8), 1),
+    )
+    feature2 = ScriptScene(
+        scene_id=0, role="feature",
+        narration=f"{rnd.choice(feature_intros_2)} {usp2}.",
+        on_screen_text=rnd.choice(feature_texts_2),
+        badge_text=rnd.choice(["ĐIỂM CỘNG #2", "TIỆN LỢI", "SIÊU ỔN"]),
+        image_index=2 % img_n, motion_effect=motions[1], duration_sec=round(rnd.uniform(4.5, 5.5), 1),
+    )
+    proof = ScriptScene(
+        scene_id=0, role="proof",
+        narration=f"{rnd.choice(proof_intros)} {review_line}.",
+        on_screen_text=rnd.choice(proof_texts),
+        badge_text=rnd.choice(["KHÁCH HÀNG KIỂM CHỨNG", "ĐÁNH GIÁ THẬT", "5⭐ THỰC TẾ"]),
+        image_index=rnd.randrange(img_n), motion_effect=motions[2], duration_sec=round(rnd.uniform(4.5, 5.5), 1),
+    )
+    middle = [feature1, feature2, proof]
+    if rnd.random() < 0.4:
+        middle = [proof, feature1, feature2]
 
     scenes: List[ScriptScene] = [
         ScriptScene(
-            scene_id=1,
-            role="hook",
-            narration=hook_narration,
-            on_screen_text=title_hook,
-            badge_text=product.discount_badge or "HOT TREND",
-            image_index=0,
-            motion_effect="zoom_in",
-            duration_sec=4.5,
+            scene_id=0, role="hook", narration=hook_narration, on_screen_text=title_hook,
+            badge_text=product.discount_badge or rnd.choice(["HOT TREND", "ĐANG HOT", "MỚI"]),
+            image_index=0, motion_effect=rnd.choice(["zoom_in", "float_spring"]), duration_sec=4.5,
         ),
+        *middle,
         ScriptScene(
-            scene_id=2,
-            role="feature",
-            narration=f"Điểm ăn tiền đầu tiên: {usp1}.",
-            on_screen_text="Tính năng vượt trội",
-            badge_text="ĐIỂM CỘNG #1",
-            image_index=1 % img_n,
-            motion_effect="float_spring",
-            duration_sec=5.5,
-        ),
-        ScriptScene(
-            scene_id=3,
-            role="feature",
-            narration=f"Chưa hết đâu, {usp2}.",
-            on_screen_text="Trải nghiệm thực tế mượt mà",
-            badge_text="ĐIỂM CỘNG #2",
-            image_index=2 % img_n,
-            motion_effect="pan_up",
-            duration_sec=5.0,
-        ),
-        ScriptScene(
-            scene_id=4,
-            role="proof",
-            narration=f"Khách nhận hàng đều khen: {review_line}.",
-            on_screen_text=product.sold_count or "Đánh giá 5⭐ thực tế",
-            badge_text="KHÁCH HÀNG KIỂM CHỨNG",
-            image_index=0,
-            motion_effect="split_card",
-            duration_sec=5.0,
-        ),
-        ScriptScene(
-            scene_id=5,
-            role="cta",
-            narration=f"Hôm nay {price_phrase}, mình gắn sẵn ở giỏ hàng góc trái, bấm kiểm tra voucher ngay trước khi về giá cũ nhé!",
-            on_screen_text=f"Săn ngay {product.price or 'ưu đãi'} tại Giỏ Hàng!",
-            badge_text="MUA NGAY KẺO HẾT",
-            image_index=(img_n - 1) % img_n,
-            motion_effect="zoom_in",
-            duration_sec=5.0,
+            scene_id=0, role="cta", narration=rnd.choice(ctas), on_screen_text=rnd.choice(cta_texts),
+            badge_text=rnd.choice(["MUA NGAY KẺO HẾT", "SỐ LƯỢNG CÓ HẠN", "CHỐT ĐƠN NGAY"]),
+            image_index=(img_n - 1) % img_n, motion_effect=motions[3], duration_sec=5.0,
         ),
     ]
+    for i, sc in enumerate(scenes, start=1):
+        sc.scene_id = i
+
+    captions = [
+        f"Trải nghiệm thực tế {short_name} — {price_phrase}! Bấm giỏ hàng góc trái săn mã giảm giá nha.",
+        f"{short_name}: dùng rồi mới thấy đáng tiền. Link ở giỏ hàng góc trái 👈",
+        f"Review nhanh {short_name}, {price_phrase}. Ai cần thì ghé giỏ hàng nha!",
+    ]
+    tag_pool = ["#tiktokshop", "#reviewchat", "#sansale", "#xuhuong", "#review", "#dealhot", "#muasamonline", "#goiy"]
+    hashtags = ["#tiktokshop"] + rnd.sample(tag_pool[1:], 3)
 
     return VideoScript(
         hook_style=hook_style,
         target_duration_sec=target_duration_sec,
         title_hook=title_hook,
         scenes=scenes,
-        caption=f"Trải nghiệm thực tế {short_name} — {price_phrase}! Bấm giỏ hàng góc trái săn mã giảm giá nha.",
-        hashtags=["#tiktokshop", "#reviewchat", "#sansale", "#xuhuong"],
+        caption=rnd.choice(captions),
+        hashtags=hashtags,
         token_usage_estimate=0,
         used_provider="template_offline (Chưa điền API Key -> dùng kịch bản mẫu 0 token)",
     )
@@ -237,6 +323,7 @@ async def generate_affiliate_script(
     target_duration_sec: int,
     custom_angle: str,
     settings: StudioSettings,
+    previous_script: VideoScript | None = None,
 ) -> VideoScript:
     prompt = _build_compact_prompt(product, hook_style, target_duration_sec, custom_angle)
 
@@ -258,7 +345,14 @@ async def generate_affiliate_script(
         raw_json, tokens = await _call_openai_compatible(prompt, settings)
         used_provider = f"openai ({settings.openai_model})"
     else:
-        return _generate_smart_fallback_script(product, hook_style, target_duration_sec)
+        prev_first = (
+            previous_script.scenes[0].narration
+            if previous_script and previous_script.scenes
+            else ""
+        )
+        return _generate_smart_fallback_script(
+            product, hook_style, target_duration_sec, custom_angle, prev_first
+        )
 
     img_n = max(1, len(product.images))
     scenes_raw = raw_json.get("scenes") or []

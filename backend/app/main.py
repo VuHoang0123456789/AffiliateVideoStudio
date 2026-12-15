@@ -4,7 +4,7 @@ import asyncio
 import logging
 from typing import List
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
@@ -152,6 +152,7 @@ async def api_generate_script(req: GenerateScriptRequest):
             target_duration_sec=req.target_duration_sec,
             custom_angle=req.custom_angle,
             settings=settings,
+            previous_script=proj.script,
         )
         proj.script = script
         save_project(proj)
@@ -237,7 +238,7 @@ async def api_list_douyin():
 @app.post("/api/douyin/download", response_model=DouyinItem)
 async def api_download_douyin(req: DouyinDownloadRequest):
     try:
-        return await download_douyin_video(req.url, req.title_hint)
+        return await download_douyin_video(req.url, req.title_hint, req.cookies)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
@@ -246,11 +247,11 @@ async def api_download_douyin(req: DouyinDownloadRequest):
 
 
 @app.post("/api/douyin/upload", response_model=DouyinItem)
-async def api_upload_douyin(file: UploadFile = File(...)):
+async def api_upload_douyin(file: UploadFile = File(...), source_url: str = Form("")):
     content = await file.read()
     if len(content) < 1000:
         raise HTTPException(status_code=400, detail="File video không hợp lệ hoặc rỗng.")
-    return save_uploaded_douyin_file(file.filename or "douyin_video.mp4", content)
+    return save_uploaded_douyin_file(file.filename or "douyin_video.mp4", content, source_url)
 
 
 @app.post("/api/douyin/transform", response_model=DouyinItem)

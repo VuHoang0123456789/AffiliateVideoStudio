@@ -32,6 +32,17 @@ type TikTokPortal = 'affiliate_center' | 'google_product' | 'tiktok_video';
 const CHROME_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
+const CREATOR_URL_STORAGE_KEY = 'tiktokShopStartUrl';
+const DEFAULT_CREATOR_URL = 'https://shop.tiktok.com/vn/c';
+
+function getCreatorAffiliateUrl(): string {
+  try {
+    return localStorage.getItem(CREATOR_URL_STORAGE_KEY) || DEFAULT_CREATOR_URL;
+  } catch {
+    return DEFAULT_CREATOR_URL;
+  }
+}
+
 function buildPlatformSearchUrl(
   platform: PlatformKey,
   kw: string,
@@ -58,8 +69,10 @@ function buildPlatformSearchUrl(
 
   // TikTok Shop on PC Vietnam:
   // Note: tiktok.com/search on PC VN only shows user videos, NOT TikTok Shop product cards!
+  // affiliate.tiktok.com is the SELLER-side affiliate portal, so creators get bounced to Seller login.
+  // Open the public TikTok Shop VN storefront by default (or the page the user saved).
   if (tiktokPortal === 'affiliate_center') {
-    return 'https://affiliate.tiktok.com/connection/product';
+    return getCreatorAffiliateUrl();
   }
   if (tiktokPortal === 'google_product') {
     const q = encodeURIComponent(`${trimmed || 'áo khoác'} TikTok Shop giá`);
@@ -217,19 +230,99 @@ export const DiscoveryScreen: React.FC<DiscoveryScreenProps> = ({
     setError(null);
     try {
       if (targetTab === 'douyin' || platform === 'douyin') {
+        // Douyin feed/search pages hold MANY <video> elements: pick the one actually
+        // playing (or the biggest one visible on screen), not simply the first in the DOM.
         const dyData = await wv.executeJavaScript(`
           (() => {
-            const vid = document.querySelector('video');
-            const src = vid ? (vid.currentSrc || vid.src || (vid.querySelector('source')?.src ?? '')) : '';
-            const title = document.querySelector('h1')?.innerText || document.title || 'Video Douyin';
-            return { videoSrc: src, pageUrl: location.href, title: title.trim() };
+            const vh = window.innerHeight, vw = window.innerWidth;
+            const visibleArea = (el) => {
+              const r = el.getBoundingClientRect();
+              const w = Math.max(0, Math.min(r.right, vw) - Math.max(r.left, 0));
+              const h = Math.max(0, Math.min(r.bottom, vh) - Math.max(r.top, 0));
+              return w * h;
+            };
+            const videos = Array.from(document.querySelectorAll('video'));
+            const scored = videos
+              .map((v) => ({ v, area: visibleArea(v), playing: !v.paused && !v.ended && v.readyState > 2 }))
+              .filter((x) => x.area > 0)
+              .sort((a, b) => (Number(b.playing) - Number(a.playing)) || (b.area - a.area));
+            const vid = scored[0]?.v || null;
+
+            const abs = (s) => {
+              if (!s) return '';
+              if (s.startsWith('//')) return location.protocol + s;
+              return s;
+            };
+            const sources = [];
+            if (vid) {
+              for (const s of [vid.currentSrc, vid.src, ...Array.from(vid.querySelectorAll('source')).map((x) => x.getAttribute('src') || x.src)]) {
+                const u = abs(s || '');
+                if (/^https?:/i.test(u) && !sources.includes(u)) sources.push(u);
+              }
+            }
+
+            const url = location.href;
+            const idMatch = url.match(/[?&](?:modal_id|vid)=(\\d{8,})/) || url.match(/\\/video\\/(\\d{8,})/);
+            const videoId = idMatch ? idMatch[1] : '';
+
+            // Caption text near the playing video (Douyin shows it under/over the player)
+            let title = '';
+            let node = vid;
+            for (let i = 0; node && i < 8 && !title; i++) {
+              node = node.parentElement;
+              const cap = node?.querySelector('[data-e2e="video-desc"], [data-e2e="detail-video-info"] h1, h1');
+              const t = cap?.innerText?.trim();
+              if (t && t.length > 2) title = t;
+            }
+            title = (title || document.title || 'Video Douyin').replace(/\\s+/g, ' ').trim();
+
+            return { sources, pageUrl: url, videoId, title, hasVideo: !!vid };
           })();
         `);
-        const candidateUrl =
-          dyData?.videoSrc && dyData.videoSrc.startsWith('http')
-            ? dyData.videoSrc
-            : dyData?.pageUrl;
-        const item = await studioApi.downloadDouyin(candidateUrl, dyData?.title || '');
+
+        if (!dyData?.hasVideo) {
+          throw new Error('Chưa thấy video nào đang hiển thị. Hãy mở/bấm phát một video Douyin rồi thử lại.');
+        }
+
+        const title = (dyData.title || 'Video Douyin').slice(0, 100);
+        const api = window.electronAPI;
+        let item = null;
+        const errors: string[] = [];
+
+        // 1) Download the exact stream the player is using, through the webview's session.
+        if (api?.fetchVideo) {
+          for (const src of dyData.sources as string[]) {
+            try {
+              const bytes = await api.fetchVideo(src);
+              const safeName = title.replace(/[\\\\/:*?"<>|]/g, ' ').trim() || 'douyin_video';
+              const file = new File([new Uint8Array(bytes)], `${safeName}.mp4`, { type: 'video/mp4' });
+              item = await studioApi.uploadDouyinFile(file, dyData.pageUrl);
+              break;
+            } catch (e: any) {
+              errors.push(e?.message || String(e));
+            }
+          }
+        }
+
+        // 2) Fallback: let the backend (yt-dlp) fetch the video page with the browser cookies.
+        if (!item) {
+          const pageUrl = dyData.videoId
+            ? `https://www.douyin.com/video/${dyData.videoId}`
+            : dyData.pageUrl;
+          const cookies = (await api?.getDouyinCookies?.()) || '';
+          try {
+            item = await studioApi.downloadDouyin(pageUrl, title, cookies);
+          } catch (e: any) {
+            errors.push(e?.message || String(e));
+            throw new Error(
+              'Không tải được video này. ' +
+                (dyData.videoId
+                  ? 'Hãy bấm vào video để mở riêng (địa chỉ có /video/ hoặc modal_id) rồi thử lại.'
+                  : 'Hãy bấm vào video để mở riêng rồi thử lại.') +
+                ' Chi tiết: ' + errors.join(' | ')
+            );
+          }
+        }
         onDouyinCaptured(item);
       } else {
         const prodData = await wv.executeJavaScript(`
@@ -309,7 +402,7 @@ export const DiscoveryScreen: React.FC<DiscoveryScreenProps> = ({
 
         if (prodData?.isTikTokVideoPage) {
           setError(
-            'Lưu ý: Trang tiktok.com trên máy tính Việt Nam chỉ hiển thị VIDEO chứ không có danh sách Sản phẩm TikTok Shop! Để chọn sản phẩm thật (đủ ảnh HD + giá), hãy dùng nút [Chợ SP TikTok Affiliate Center] hoặc chuyển sang tab [Tiki / Shopee] để lấy sản phẩm cùng loại.'
+            'Lưu ý: Trang tiktok.com trên máy tính Việt Nam chỉ hiển thị VIDEO chứ không có danh sách Sản phẩm TikTok Shop! Để chọn sản phẩm thật (đủ ảnh HD + giá), hãy dùng nút [1. TikTok Shop VN] hoặc chuyển sang tab [Tiki / Shopee] để lấy sản phẩm cùng loại.'
           );
         }
 
@@ -431,8 +524,37 @@ export const DiscoveryScreen: React.FC<DiscoveryScreenProps> = ({
                   : 'bg-slate-900 text-slate-300 hover:bg-slate-800'
               }`}
             >
-              1. Chợ SP TikTok Affiliate Center (Chuẩn nhất, cần login Creator)
+              1. TikTok Shop VN (xem SP trực tiếp)
             </button>
+            {tiktokPortal === 'affiliate_center' && (
+              <>
+                <button
+                  onClick={() => {
+                    const current = addressInput.trim();
+                    if (!current.startsWith('http')) return;
+                    localStorage.setItem(CREATOR_URL_STORAGE_KEY, current);
+                    setError(null);
+                    alert('Đã lưu. Lần sau bấm nút 1 sẽ mở thẳng trang này:\n' + current);
+                  }}
+                  className="px-2.5 py-1 rounded-lg font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 hover:bg-emerald-500/30"
+                  title="Mở đúng trang chợ sản phẩm Affiliate rồi bấm nút này để lần sau ứng dụng mở thẳng trang đó"
+                >
+                  💾 Lưu trang này làm trang mặc định
+                </button>
+                <button
+                  onClick={() => {
+                    localStorage.removeItem(CREATOR_URL_STORAGE_KEY);
+                    setBrowserUrl(DEFAULT_CREATOR_URL);
+                    setAddressInput(DEFAULT_CREATOR_URL);
+                    webviewRef.current?.loadURL?.(DEFAULT_CREATOR_URL);
+                  }}
+                  className="px-2.5 py-1 rounded-lg font-bold bg-slate-900 text-slate-400 hover:bg-slate-800"
+                  title="Bỏ trang đã lưu, quay về shop.tiktok.com/vn/c"
+                >
+                  Về mặc định
+                </button>
+              </>
+            )}
             <button
               onClick={() => setTiktokPortal('google_product')}
               className={`px-2.5 py-1 rounded-lg font-bold transition ${
@@ -465,7 +587,7 @@ export const DiscoveryScreen: React.FC<DiscoveryScreenProps> = ({
                 platform === 'douyin'
                   ? 'Gõ từ khóa tìm video xu hướng trên Douyin...'
                   : platform === 'tiktok' && tiktokPortal === 'affiliate_center'
-                  ? 'Tìm trực tiếp trong ô tìm kiếm của trang TikTok Affiliate Center bên dưới...'
+                  ? 'Chọn danh mục / tìm trực tiếp trên trang TikTok Shop bên dưới...'
                   : 'Nhập tên sản phẩm (VD: áo khoác, tai nghe bluetooth, máy xay)...'
               }
               className="flex-1 bg-transparent text-sm text-slate-100 outline-none placeholder:text-slate-500"

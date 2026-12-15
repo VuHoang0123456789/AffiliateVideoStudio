@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, shell, session } = require('electron');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 
@@ -46,6 +46,43 @@ app.on('web-contents-created', (_event, contents) => {
       return { action: 'deny' };
     });
   }
+});
+
+// Same persistent session as the embedded <webview> (partition 'persist:marketplace_session').
+const WEBVIEW_PARTITION = 'persist:marketplace_session';
+
+// Download a Douyin video stream through the webview's own session (cookies + Referer),
+// so the CDN accepts it exactly like the player inside the page did.
+ipcMain.handle('studio:fetch-video', async (_event, url) => {
+  if (!url || !/^https?:\/\//i.test(url)) throw new Error('Link video không hợp lệ');
+  const ses = session.fromPartition(WEBVIEW_PARTITION);
+  const res = await ses.fetch(url, {
+    headers: { Referer: 'https://www.douyin.com/', 'User-Agent': CHROME_UA },
+  });
+  if (!res.ok) throw new Error('Máy chủ video trả lỗi ' + res.status);
+  const buf = new Uint8Array(await res.arrayBuffer());
+  if (buf.byteLength < 10000) throw new Error('Dữ liệu video quá nhỏ, có thể bị chặn');
+  return buf;
+});
+
+// Export douyin.com cookies of the webview session in Netscape format (for yt-dlp fallback).
+ipcMain.handle('studio:get-douyin-cookies', async () => {
+  const ses = session.fromPartition(WEBVIEW_PARTITION);
+  const cookies = await ses.cookies.get({ domain: 'douyin.com' });
+  const lines = ['# Netscape HTTP Cookie File'];
+  for (const c of cookies) {
+    const domain = c.domain || '.douyin.com';
+    lines.push([
+      domain,
+      domain.startsWith('.') ? 'TRUE' : 'FALSE',
+      c.path || '/',
+      c.secure ? 'TRUE' : 'FALSE',
+      Math.floor(c.expirationDate || 0),
+      c.name,
+      c.value,
+    ].join('\t'));
+  }
+  return lines.join('\n') + '\n';
 });
 
 ipcMain.handle('studio:open-explorer', async (_event, targetPath) => {

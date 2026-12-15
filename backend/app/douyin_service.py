@@ -5,6 +5,7 @@ import hashlib
 import json
 import re
 import subprocess
+import sys
 from pathlib import Path
 from typing import List, Optional
 
@@ -127,9 +128,18 @@ async def _try_direct_douyin_share_extract(url: str, out_mp4: Path) -> tuple[boo
     return False, "", ""
 
 
-async def download_douyin_video(url: str, title_hint: str = "") -> DouyinItem:
+def _normalize_douyin_url(url: str) -> str:
+    """douyin.com/...?modal_id=123 (video opened as popup on feed/search) -> douyin.com/video/123."""
+    m = re.search(r"[?&](?:modal_id|vid)=(\d{8,})", url)
+    if m and "douyin.com" in url and "/video/" not in url:
+        return f"https://www.douyin.com/video/{m.group(1)}"
+    return url
+
+
+async def download_douyin_video(url: str, title_hint: str = "", cookies: str = "") -> DouyinItem:
     clean_url = re.search(r"https?://[^\s]+", url.strip())
     target_url = clean_url.group(0) if clean_url else url.strip()
+    target_url = _normalize_douyin_url(target_url)
     if not target_url:
         raise ValueError("Vui lòng nhập link video Douyin hoặc chọn từ tab trình duyệt Douyin.")
 
@@ -154,23 +164,27 @@ async def download_douyin_video(url: str, title_hint: str = "") -> DouyinItem:
 
     # 2. Try yt-dlp fallback
     if not ok or not raw_mp4.exists():
-        proc = subprocess.run(
-            [
-                "python",
-                "-m",
-                "yt_dlp",
-                "--no-playlist",
-                "--no-warnings",
-                "-f",
-                "mp4/best",
-                "-o",
-                str(raw_mp4),
-                target_url,
-            ],
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
+        # Use the backend's own interpreter (.venv), not whatever `python` is on PATH.
+        cmd = [
+            sys.executable,
+            "-m",
+            "yt_dlp",
+            "--no-playlist",
+            "--no-warnings",
+            "-f",
+            "mp4/best",
+            "-o",
+            str(raw_mp4),
+        ]
+        cookie_file = vdir / "cookies.txt"
+        if cookies.strip():
+            cookie_file.write_text(cookies, encoding="utf-8")
+            cmd += ["--cookies", str(cookie_file)]
+        cmd.append(target_url)
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
+        finally:
+            cookie_file.unlink(missing_ok=True)
         if proc.returncode != 0 or not raw_mp4.exists():
             # Clean empty dir
             if not raw_mp4.exists():
@@ -198,7 +212,7 @@ async def download_douyin_video(url: str, title_hint: str = "") -> DouyinItem:
     return _save_douyin_meta(item)
 
 
-def save_uploaded_douyin_file(filename: str, content: bytes) -> DouyinItem:
+def save_uploaded_douyin_file(filename: str, content: bytes, source_url: str = "") -> DouyinItem:
     vid = f"dy_{dt.datetime.now().strftime('%Y%m%d_%H%M%S')}_{hashlib.md5(filename.encode()).hexdigest()[:6]}"
     vdir = DOUYIN_DIR / vid
     vdir.mkdir(parents=True, exist_ok=True)
@@ -208,9 +222,9 @@ def save_uploaded_douyin_file(filename: str, content: bytes) -> DouyinItem:
     dur, w, h, _ = _probe_video(raw_mp4)
     item = DouyinItem(
         video_id=vid,
-        title=filename,
-        author="Local / Douyin",
-        source_url="local_upload",
+        title=re.sub(r"\.mp4$", "", filename, flags=re.I)[:120],
+        author="Douyin" if source_url else "Local / Douyin",
+        source_url=source_url or "local_upload",
         raw_video_url=f"{BACKEND_BASE}/workspace/douyin/{vid}/raw.mp4",
         duration_sec=dur,
         width=w,

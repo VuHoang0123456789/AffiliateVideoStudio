@@ -27,6 +27,10 @@ const HOOK_STYLES = [
   { id: 'top_3_reasons', label: 'Top 3 điểm đáng tiền nhất' },
   { id: 'flash_sale', label: 'Săn Deal giảm sâu / Flash Sale' },
   { id: 'honest_review', label: 'Review thực tế chân thật' },
+  { id: 'storytelling', label: 'Kể chuyện đời thường' },
+  { id: 'unboxing', label: 'Đập hộp / Mở hàng' },
+  { id: 'comparison', label: 'So sánh trước – sau' },
+  { id: 'gift_idea', label: 'Gợi ý quà tặng' },
 ];
 
 const MOTION_EFFECTS = [
@@ -54,6 +58,7 @@ export const AiBuilderScreen: React.FC<AiBuilderScreenProps> = ({
   const [savingScript, setSavingScript] = useState(false);
   const [rendering, setRendering] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
 
   const scenes: SceneItem[] = project?.script?.scenes || [];
   const totalFrames = useMemo(() => {
@@ -86,6 +91,7 @@ export const AiBuilderScreen: React.FC<AiBuilderScreenProps> = ({
   const handleGenerateScript = async () => {
     setGenLoading(true);
     setError(null);
+    setNotice(null);
     try {
       const updated = await studioApi.generateScript({
         project_id: project.project_id,
@@ -94,6 +100,15 @@ export const AiBuilderScreen: React.FC<AiBuilderScreenProps> = ({
         custom_angle: customAngle,
       });
       onProjectUpdated(updated);
+      const time = new Date().toLocaleTimeString('vi-VN');
+      const isTemplate = (updated.script?.used_provider || '').startsWith('template');
+      let msg = isTemplate
+        ? `Đã viết kịch bản mới lúc ${time} (kịch bản mẫu — nhập Gemini API Key trong Cài đặt để AI viết riêng cho từng sản phẩm).`
+        : `Đã viết kịch bản mới lúc ${time} bằng ${updated.script?.used_provider}.`;
+      if (updated.voice_url) {
+        msg += ' Lưu ý: giọng đọc cũ không còn khớp, hãy tạo lại giọng đọc ở Bước 2.';
+      }
+      setNotice(msg);
     } catch (err: any) {
       setError(err?.message || 'Lỗi tạo kịch bản AI');
     } finally {
@@ -326,6 +341,12 @@ export const AiBuilderScreen: React.FC<AiBuilderScreenProps> = ({
                 Tạo Voice & Phụ đề
               </button>
             </div>
+          </div>
+        )}
+
+        {notice && !error && (
+          <div className="bg-emerald-500/10 border border-emerald-500/40 text-emerald-300 text-xs p-3 rounded-xl">
+            {notice}
           </div>
         )}
 
