@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import hashlib
 import json
@@ -14,6 +15,12 @@ import httpx
 from app.config import DOUYIN_DIR
 from app.models import DouyinEditRequest, DouyinItem
 from app.tts_service import synthesize_voice_with_timings
+from app.vietsub_service import (
+    build_synced_vietsub_dub_wav,
+    get_subtitles_path,
+    load_subtitles,
+    write_vietsub_ass_for_render,
+)
 
 BACKEND_BASE = "http://127.0.0.1:8765"
 
@@ -76,7 +83,9 @@ def list_douyin_items() -> List[DouyinItem]:
     out: List[DouyinItem] = []
     for mpath in sorted(DOUYIN_DIR.glob("*/meta.json"), reverse=True):
         try:
-            out.append(DouyinItem(**json.loads(mpath.read_text(encoding="utf-8"))))
+            it = DouyinItem(**json.loads(mpath.read_text(encoding="utf-8")))
+            it.has_vietsub = get_subtitles_path(it.video_id).exists()
+            out.append(it)
         except Exception:
             pass
     return out
@@ -86,7 +95,9 @@ def get_douyin_item(video_id: str) -> Optional[DouyinItem]:
     mpath = DOUYIN_DIR / video_id / "meta.json"
     if not mpath.exists():
         return None
-    return DouyinItem(**json.loads(mpath.read_text(encoding="utf-8")))
+    it = DouyinItem(**json.loads(mpath.read_text(encoding="utf-8")))
+    it.has_vietsub = get_subtitles_path(video_id).exists()
+    return it
 
 
 async def _try_direct_douyin_share_extract(url: str, out_mp4: Path) -> tuple[bool, str, str]:
@@ -234,14 +245,58 @@ def save_uploaded_douyin_file(filename: str, content: bytes, source_url: str = "
     return _save_douyin_meta(item)
 
 
+_CACHED_VIDEO_ENCODER: Optional[List[str]] = None
+
+
+def _get_fast_h264_encoder_args() -> List[str]:
+    """Auto-detect hardware GPU H.264 encoder (NVENC / AMD AMF / Intel QSV) with CPU fallback."""
+    global _CACHED_VIDEO_ENCODER
+    if _CACHED_VIDEO_ENCODER is not None:
+        return list(_CACHED_VIDEO_ENCODER)
+
+    candidates = [
+        ("h264_nvenc", ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "23"]),
+        ("h264_amf", ["-c:v", "h264_amf", "-quality", "speed", "-rc", "cqp", "-qp_i", "23", "-qp_p", "23"]),
+        ("h264_qsv", ["-c:v", "h264_qsv", "-global_quality", "23"]),
+    ]
+    for name, args in candidates:
+        try:
+            probe = subprocess.run(
+                [
+                    "ffmpeg",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=black:s=256x256:d=0.1",
+                    "-c:v",
+                    name,
+                    "-f",
+                    "null",
+                    "-",
+                ],
+                capture_output=True,
+                timeout=6,
+            )
+            if probe.returncode == 0:
+                _CACHED_VIDEO_ENCODER = args
+                return list(args)
+        except Exception:
+            pass
+
+    _CACHED_VIDEO_ENCODER = ["-c:v", "libx264", "-preset", "superfast", "-crf", "23"]
+    return list(_CACHED_VIDEO_ENCODER)
+
+
 async def transform_douyin_video(req: DouyinEditRequest) -> DouyinItem:
     """
-    FFmpeg Anti-Duplicate & Remix Pipeline:
-    - Trims head/tail
-    - Horizontal mirror, zoom-crop, color boost, speed adjustment
-    - Optional 9:16 blurred background canvas + bottom Chinese-subtitle mask bar
-    - Optional mute original audio + overlay fresh Vietnamese Edge TTS voiceover
-    - Strips all source metadata (-map_metadata -1)
+    High-speed FFmpeg Anti-Duplicate & Remix Pipeline:
+    - Downscales huge 2K/4K 60fps sources early & normalizes to 30fps
+    - Uses 144x-faster downsampled bicubic blur backdrop for 9:16 canvas
+    - Uses GPU hardware H.264 encoder (AMD AMF / NVENC / QSV) with automatic CPU fallback
+    - Runs in background thread without 180s timeout bottleneck on 30-60 min compilations
     """
     item = get_douyin_item(req.video_id)
     if not item:
@@ -255,10 +310,27 @@ async def transform_douyin_video(req: DouyinEditRequest) -> DouyinItem:
     dur, _, _, has_orig_audio = _probe_video(raw_mp4)
     start_s = max(0.0, min(req.trim_start_sec, max(0.0, dur - 1.0)))
     keep_dur = max(1.0, dur - start_s - max(0.0, req.trim_end_sec)) if dur > 1.5 else max(1.0, dur)
+    if req.max_duration_sec and req.max_duration_sec > 0.5:
+        keep_dur = min(keep_dur, req.max_duration_sec)
 
-    # Prepare optional Vietnamese voiceover via Edge TTS
-    tts_mp3: Optional[Path] = None
-    if req.voiceover_text.strip():
+    speed = max(0.85, min(1.30, req.speed_factor))
+    zoom = max(100.0, min(130.0, req.zoom_percent)) / 100.0
+
+    # Load saved Vietsub segments if burning hardsub or generating synced Vietnamese dubbing
+    segments = load_subtitles(item.video_id) if (req.burn_vietsub or req.dub_with_vietsub) else []
+
+    # Prepare optional audio replacement: either synced Vietsub multi-line dubbing OR single voiceover_text
+    tts_audio_path: Optional[Path] = None
+    if req.dub_with_vietsub and segments:
+        tts_audio_path = await build_synced_vietsub_dub_wav(
+            video_id=item.video_id,
+            segments=segments,
+            trim_start_sec=start_s,
+            keep_dur_sec=keep_dur,
+            speed_factor=speed,
+            voice=req.voiceover_voice or "vi-VN-HoaiMyNeural",
+        )
+    elif req.voiceover_text.strip():
         tts_mp3 = vdir / "voiceover_vi.mp3"
         await synthesize_voice_with_timings(
             text=req.voiceover_text.strip(),
@@ -266,15 +338,34 @@ async def transform_douyin_video(req: DouyinEditRequest) -> DouyinItem:
             voice=req.voiceover_voice or "vi-VN-HoaiMyNeural",
             rate="+5%",
         )
+        tts_audio_path = tts_mp3
 
-    speed = max(0.85, min(1.30, req.speed_factor))
-    zoom = max(100.0, min(130.0, req.zoom_percent)) / 100.0
+    # Prepare .ass hardsub file inside vdir (relative filename avoids Windows drive-colon FFmpeg escaping issues!)
+    ass_filename = "_render_vietsub.ass"
+    ass_path = vdir / ass_filename
+    has_ass = False
+    if req.burn_vietsub and segments:
+        has_ass = write_vietsub_ass_for_render(
+            segments=segments,
+            out_ass_path=ass_path,
+            trim_start_sec=start_s,
+            keep_dur_sec=keep_dur,
+            speed_factor=speed,
+            style_mode=req.vietsub_style,
+            color_mode=req.vietsub_color,
+            font_size=req.vietsub_font_size,
+            margin_v=req.vietsub_margin_v,
+        )
 
-    fg_filters: List[str] = []
+    # Normalize frame rate to 30fps and cap working width to 1280px BEFORE heavy pixel filters
+    fg_filters: List[str] = ["fps=30", "scale='min(1280,iw)':-2"]
     if req.mirror_horizontal:
         fg_filters.append("hflip")
     if zoom > 1.001:
-        fg_filters.append(f"scale=trunc(iw*{zoom:.3f}/2)*2:trunc(ih*{zoom:.3f}/2)*2,crop=trunc(iw/{zoom:.3f}/2)*2:trunc(ih/{zoom:.3f}/2)*2")
+        fg_filters.append(
+            f"scale=trunc(iw*{zoom:.3f}/2)*2:trunc(ih*{zoom:.3f}/2)*2,"
+            f"crop=trunc(iw/{zoom:.3f}/2)*2:trunc(ih/{zoom:.3f}/2)*2"
+        )
     if req.color_boost:
         fg_filters.append("eq=contrast=1.05:saturation=1.08:brightness=0.01")
     if abs(speed - 1.0) > 0.005:
@@ -288,68 +379,118 @@ async def transform_douyin_video(req: DouyinEditRequest) -> DouyinItem:
             f"drawbox=x=0:y=ih*(1-{frac}-0.05):w=iw:h=ih*{frac}:color=black@0.78:t=fill"
         )
 
-    fg_chain = ",".join(fg_filters) if fg_filters else "null"
+    fg_chain = ",".join(fg_filters)
+    ass_tail = f",ass={ass_filename}" if has_ass else ""
 
     if req.canvas_blur_9_16:
-        # Build crisp 1080x1920 9:16 layout with blurred ambient backdrop + sharp centered video
+        # Fast-blur technique: blur at 90x160 then bicubic-upscale to 1080x1920 (~100x faster than 1080x1920 boxblur!)
         v_complex = (
             f"[0:v]{fg_chain},split=2[fg_raw][bg_raw];"
-            f"[bg_raw]scale=1080:1920:force_original_aspect_ratio=increase,"
-            f"crop=1080:1920,boxblur=24:4,eq=brightness=-0.12[bg];"
+            f"[bg_raw]scale=90:160:force_original_aspect_ratio=increase,"
+            f"crop=90:160,boxblur=5:2,eq=brightness=-0.12,scale=1080:1920:flags=bicubic[bg];"
             f"[fg_raw]scale=1020:1760:force_original_aspect_ratio=decrease[fg];"
-            f"[bg][fg]overlay=(W-w)/2:(H-h)/2,format=yuv420p[vout]"
+            f"[bg][fg]overlay=(W-w)/2:(H-h)/2{ass_tail},format=yuv420p[vout]"
         )
     else:
         v_complex = (
             f"[0:v]{fg_chain},scale=1080:1920:force_original_aspect_ratio=decrease,"
-            f"pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black,format=yuv420p[vout]"
+            f"pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black{ass_tail},format=yuv420p[vout]"
         )
 
     edited_mp4 = vdir / "edited.mp4"
-    cmd: List[str] = ["ffmpeg", "-y", "-ss", f"{start_s:.2f}", "-t", f"{keep_dur:.2f}", "-i", str(raw_mp4)]
 
-    if tts_mp3 and tts_mp3.exists():
-        cmd.extend(["-i", str(tts_mp3)])
+    def _build_cmd(v_enc_args: List[str]) -> List[str]:
+        cmd: List[str] = [
+            "ffmpeg",
+            "-y",
+            "-ss",
+            f"{start_s:.2f}",
+            "-t",
+            f"{keep_dur:.2f}",
+            "-i",
+            str(raw_mp4),
+        ]
+        if tts_audio_path and tts_audio_path.exists():
+            cmd.extend(["-i", str(tts_audio_path)])
+            # If user unchecked mute_original_audio, mix soft original BGM/SFX beneath Vietnamese dubbing!
+            bgm_vol = max(0.0, min(0.6, req.original_bgm_volume))
+            if not req.mute_original_audio and has_orig_audio and bgm_vol > 0.01:
+                orig_tempo = f"atempo={speed:.4f}," if abs(speed - 1.0) > 0.005 else ""
+                a_mix = (
+                    f"[0:a]{orig_tempo}volume={bgm_vol:.2f}[bg_a];"
+                    f"[1:a]volume=1.15[dub_a];"
+                    f"[bg_a][dub_a]amix=inputs=2:duration=first:dropout_transition=0[aout]"
+                )
+                cmd.extend([
+                    "-filter_complex",
+                    f"{v_complex};{a_mix}",
+                    "-map",
+                    "[vout]",
+                    "-map",
+                    "[aout]",
+                ])
+            else:
+                cmd.extend([
+                    "-filter_complex",
+                    v_complex,
+                    "-map",
+                    "[vout]",
+                    "-map",
+                    "1:a:0",
+                    "-shortest",
+                ])
+        elif not req.mute_original_audio and has_orig_audio:
+            a_filter = (
+                f"[0:a]atempo={speed:.4f}[aout]"
+                if abs(speed - 1.0) > 0.005
+                else "[0:a]anull[aout]"
+            )
+            cmd.extend([
+                "-filter_complex",
+                f"{v_complex};{a_filter}",
+                "-map",
+                "[vout]",
+                "-map",
+                "[aout]",
+            ])
+        else:
+            cmd.extend(["-filter_complex", v_complex, "-map", "[vout]", "-an"])
+
+        if req.strip_metadata:
+            cmd.extend(["-map_metadata", "-1"])
+
+        cmd.extend(v_enc_args)
         cmd.extend([
-            "-filter_complex",
-            v_complex,
-            "-map",
-            "[vout]",
-            "-map",
-            "1:a:0",
-            "-shortest",
+            "-c:a",
+            "aac",
+            "-movflags",
+            "+faststart",
+            str(edited_mp4),
         ])
-    elif not req.mute_original_audio and has_orig_audio:
-        a_filter = f"[0:a]atempo={speed:.4f}[aout]" if abs(speed - 1.0) > 0.005 else "[0:a]anull[aout]"
-        cmd.extend([
-            "-filter_complex",
-            f"{v_complex};{a_filter}",
-            "-map",
-            "[vout]",
-            "-map",
-            "[aout]",
-        ])
-    else:
-        cmd.extend(["-filter_complex", v_complex, "-map", "[vout]", "-an"])
+        return cmd
 
-    if req.strip_metadata:
-        cmd.extend(["-map_metadata", "-1"])
+    primary_enc = _get_fast_h264_encoder_args()
+    proc = await asyncio.to_thread(
+        subprocess.run,
+        _build_cmd(primary_enc),
+        cwd=str(vdir),
+        capture_output=True,
+        text=True,
+        timeout=3600,
+    )
 
-    cmd.extend([
-        "-c:v",
-        "libx264",
-        "-preset",
-        "veryfast",
-        "-crf",
-        "22",
-        "-c:a",
-        "aac",
-        "-movflags",
-        "+faststart",
-        str(edited_mp4),
-    ])
+    # Fallback to CPU libx264 if GPU encoder failed for any driver reason
+    if proc.returncode != 0 and primary_enc[1] != "libx264":
+        cpu_enc = ["-c:v", "libx264", "-preset", "superfast", "-crf", "23"]
+        proc = await asyncio.to_thread(
+            subprocess.run,
+            _build_cmd(cpu_enc),
+            cwd=str(vdir),
+            capture_output=True,
+            text=True,
+            timeout=3600,
+        )
 
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
     if proc.returncode != 0 or not edited_mp4.exists():
         err_tail = (proc.stderr or "FFmpeg failed")[-600:]
         raise RuntimeError(f"Lỗi xử lý FFmpeg: {err_tail}")

@@ -98,6 +98,26 @@ class DouyinDownloadRequest(BaseModel):
     cookies: str = ""  # Netscape cookie file text from the embedded browser session
 
 
+class SubtitleSegment(BaseModel):
+    id: int
+    start_sec: float
+    end_sec: float
+    text_origin: str = ""
+    text_vi: str = ""
+
+
+class DouyinTranscribeRequest(BaseModel):
+    video_id: str
+    trim_start_sec: float = 0.0
+    max_duration_sec: float = 0.0  # 0 = full video
+    model_size: str = "base"       # "base" (nhanh ~145MB) | "small" (chuẩn hơn ~460MB)
+    source_lang: str = "zh"        # "zh" | "auto" | "en"
+
+
+class DouyinSubtitlesPayload(BaseModel):
+    segments: List[SubtitleSegment] = Field(default_factory=list)
+
+
 class DouyinItem(BaseModel):
     video_id: str
     title: str
@@ -108,6 +128,7 @@ class DouyinItem(BaseModel):
     duration_sec: float = 0.0
     width: int = 0
     height: int = 0
+    has_vietsub: bool = False
     created_at: str
 
 
@@ -115,6 +136,7 @@ class DouyinEditRequest(BaseModel):
     video_id: str
     trim_start_sec: float = 0.3
     trim_end_sec: float = 0.3
+    max_duration_sec: float = 0.0  # 0 = full video, >0 = export clip of N seconds from trim_start_sec
     mirror_horizontal: bool = True
     zoom_percent: float = 105.0  # 100 - 125
     speed_factor: float = 1.04   # 0.9 - 1.25
@@ -126,3 +148,11 @@ class DouyinEditRequest(BaseModel):
     voiceover_text: str = ""
     voiceover_voice: str = "vi-VN-HoaiMyNeural"
     strip_metadata: bool = True
+    # Vietsub & Synced Dubbing options
+    burn_vietsub: bool = False
+    vietsub_style: str = "box"      # "box" (hộp đen mờ đè sub Trung) | "outline" (viền đen nổi)
+    vietsub_color: str = "yellow"   # "yellow" | "white"
+    vietsub_font_size: int = 46     # 34 - 68 (on 1080x1920)
+    vietsub_margin_v: int = 250     # 100 - 650 (px from bottom on 1920h)
+    dub_with_vietsub: bool = False  # Thuyết minh giọng Việt khớp theo từng câu Vietsub
+    original_bgm_volume: float = 0.16  # Âm lượng tiếng nền gốc giữ lại khi thuyết minh (0.0 - 0.5)

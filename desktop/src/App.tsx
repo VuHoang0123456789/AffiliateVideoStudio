@@ -20,6 +20,7 @@ export default function App() {
   const [projects, setProjects] = useState<ProjectData[]>([]);
   const [currentProject, setCurrentProject] = useState<ProjectData | null>(null);
   const [capturedDouyin, setCapturedDouyin] = useState<DouyinItem | null>(null);
+  const [pendingDouyinUrl, setPendingDouyinUrl] = useState<string | null>(null);
   const [backendOnline, setBackendOnline] = useState(false);
 
   useEffect(() => {
@@ -113,6 +114,8 @@ export default function App() {
         {activeTab === 'discovery' && (
           <DiscoveryScreen
             onProjectCreated={handleProjectCreated}
+            pendingDouyinUrl={pendingDouyinUrl}
+            onClearPendingDouyinUrl={() => setPendingDouyinUrl(null)}
             onDouyinCaptured={(dy) => {
               setCapturedDouyin(dy);
               setActiveTab('douyin');
@@ -140,7 +143,13 @@ export default function App() {
         )}
 
         {activeTab === 'douyin' && (
-          <DouyinStudioScreen initialItem={capturedDouyin} />
+          <DouyinStudioScreen
+            initialItem={capturedDouyin}
+            onOpenInBrowser={(url) => {
+              setPendingDouyinUrl(url);
+              setActiveTab('discovery');
+            }}
+          />
         )}
 
         {activeTab === 'settings' && <SettingsScreen />}

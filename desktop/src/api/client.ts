@@ -41,6 +41,20 @@ export interface ProjectData {
   exported_video_url?: string | null;
 }
 
+export interface SubtitleSegment {
+  id: number;
+  start_sec: number;
+  end_sec: number;
+  text_origin: string;
+  text_vi: string;
+}
+
+export interface DouyinSubtitlesResponse {
+  video_id: string;
+  segments: SubtitleSegment[];
+  srt_url?: string | null;
+}
+
 export interface DouyinItem {
   video_id: string;
   title: string;
@@ -51,6 +65,7 @@ export interface DouyinItem {
   duration_sec: number;
   width: number;
   height: number;
+  has_vietsub?: boolean;
   created_at: string;
 }
 
@@ -58,6 +73,7 @@ export interface DouyinEditRequest {
   video_id: string;
   trim_start_sec: number;
   trim_end_sec: number;
+  max_duration_sec?: number;
   mirror_horizontal: boolean;
   zoom_percent: number;
   speed_factor: number;
@@ -69,6 +85,13 @@ export interface DouyinEditRequest {
   voiceover_text: string;
   voiceover_voice: string;
   strip_metadata: boolean;
+  burn_vietsub?: boolean;
+  vietsub_style?: string;
+  vietsub_color?: string;
+  vietsub_font_size?: number;
+  vietsub_margin_v?: number;
+  dub_with_vietsub?: boolean;
+  original_bgm_volume?: number;
 }
 
 declare global {
@@ -78,6 +101,12 @@ declare global {
       openInExplorer: (path: string) => Promise<boolean>;
       openInVSCode: (path: string) => Promise<boolean>;
       fetchVideo?: (url: string) => Promise<Uint8Array>;
+      saveDouyinStream?: (payload: {
+        urls: string[];
+        pageUrl: string;
+        title: string;
+        videoId?: string;
+      }) => Promise<DouyinItem>;
       getDouyinCookies?: () => Promise<string>;
     };
   }
@@ -184,5 +213,23 @@ export const studioApi = {
     apiFetch<DouyinItem>('/api/douyin/transform', {
       method: 'POST',
       body: JSON.stringify(payload),
+    }),
+  getDouyinSubtitles: (videoId: string) =>
+    apiFetch<DouyinSubtitlesResponse>(`/api/douyin/${videoId}/subtitles`),
+  saveDouyinSubtitles: (videoId: string, segments: SubtitleSegment[]) =>
+    apiFetch<DouyinSubtitlesResponse>(`/api/douyin/${videoId}/subtitles`, {
+      method: 'PUT',
+      body: JSON.stringify({ segments }),
+    }),
+  transcribeDouyin: (params: {
+    video_id: string;
+    trim_start_sec: number;
+    max_duration_sec: number;
+    model_size: string;
+    source_lang: string;
+  }) =>
+    apiFetch<DouyinSubtitlesResponse>('/api/douyin/transcribe', {
+      method: 'POST',
+      body: JSON.stringify(params),
     }),
 };

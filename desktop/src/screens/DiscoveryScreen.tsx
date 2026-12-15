@@ -22,6 +22,8 @@ import { ProductInfo } from '../remotion/types';
 interface DiscoveryScreenProps {
   onProjectCreated: (project: ProjectData, targetTab: 'ai' | 'code') => void;
   onDouyinCaptured: (item: DouyinItem) => void;
+  pendingDouyinUrl?: string | null;
+  onClearPendingDouyinUrl?: () => void;
 }
 
 type PlatformKey = 'tiktok' | 'shopee' | 'tiki' | 'douyin';
@@ -83,9 +85,298 @@ function buildPlatformSearchUrl(
     : 'https://www.tiktok.com/explore';
 }
 
+/**
+ * Runs inside the Douyin <webview> main world to extract real muxed MP4 CDN URLs
+ * even when xgplayer uses MSE (blob:https://www.douyin.com/...).
+ */
+function extractDouyinStreamInPage() {
+  const vh = window.innerHeight;
+  const vw = window.innerWidth;
+  const visibleArea = (el: Element) => {
+    const r = el.getBoundingClientRect();
+    const w = Math.max(0, Math.min(r.right, vw) - Math.max(r.left, 0));
+    const h = Math.max(0, Math.min(r.bottom, vh) - Math.max(r.top, 0));
+    return w * h;
+  };
+
+  const videos = Array.from(document.querySelectorAll('video'));
+  const scored = videos
+    .map((v) => ({
+      v,
+      area: visibleArea(v),
+      playing: !v.paused && !v.ended && v.readyState >= 2,
+    }))
+    .filter((x) => x.area > 0)
+    .sort((a, b) => Number(b.playing) - Number(a.playing) || b.area - a.area);
+
+  const vid = scored[0]?.v || videos[0] || null;
+
+  const cleanUrl = (raw: unknown): string => {
+    if (!raw || typeof raw !== 'string') return '';
+    let s = raw
+      .replace(/\\u0026/g, '&')
+      .replace(/\\u002F/gi, '/')
+      .replace(/\\\//g, '/')
+      .replace(/&amp;/g, '&')
+      .trim();
+    if (s.startsWith('//')) s = 'https:' + s;
+    if (s.startsWith('http://')) s = 'https://' + s.slice(7);
+    if (!/^https:\/\//i.test(s)) return '';
+    if (/\.m3u8(\?|$)|media-audio|mime_type=audio|\.jpg|\.webp|\.png|\.svg/i.test(s)) {
+      return '';
+    }
+    return s.replace('/playwm/', '/play/');
+  };
+
+  const h264Urls: string[] = [];
+  const otherUrls: string[] = [];
+  const addUrl = (raw: unknown, prefer = true) => {
+    const u = cleanUrl(raw);
+    if (!u) return;
+    const bucket = prefer ? h264Urls : otherUrls;
+    if (!h264Urls.includes(u) && !otherUrls.includes(u)) {
+      bucket.push(u);
+    }
+  };
+
+  const addUrlList = (list: unknown, prefer = true) => {
+    if (!Array.isArray(list)) return;
+    for (const item of list) {
+      if (typeof item === 'string') addUrl(item, prefer);
+      else if (item && typeof item === 'object') {
+        const obj = item as Record<string, unknown>;
+        addUrl(obj.src || obj.url || obj.main_url, prefer);
+      }
+    }
+  };
+
+  const url = location.href;
+  const idMatch =
+    url.match(/[?&](?:modal_id|vid)=(\d{8,})/) ||
+    url.match(/\/(?:video|note)\/(\d{8,})/);
+  let videoId = idMatch ? idMatch[1] : '';
+  let title = '';
+
+  // Helper to extract playAddr / bitRateList from a video info object
+  const harvestVideoObject = (vObj: Record<string, unknown>) => {
+    const brList = vObj.bit_rate || vObj.bitRateList;
+    if (Array.isArray(brList)) {
+      for (const br of brList) {
+        if (!br || typeof br !== 'object') continue;
+        const b = br as Record<string, unknown>;
+        const isHevc = Number(b.is_h265 || b.is_bytevc1 || b.isH265 || 0) === 1;
+        const pa = b.play_addr || b.playAddr;
+        if (Array.isArray(pa)) addUrlList(pa, !isHevc);
+        else if (pa && typeof pa === 'object') {
+          const pao = pa as Record<string, unknown>;
+          addUrlList(pao.url_list || pao.urlList, !isHevc);
+        }
+      }
+    }
+
+    for (const key of ['play_addr_h264', 'play_addr', 'playAddr', 'playApi']) {
+      const pa = vObj[key];
+      if (typeof pa === 'string') addUrl(pa, true);
+      else if (Array.isArray(pa)) addUrlList(pa, true);
+      else if (pa && typeof pa === 'object') {
+        const pao = pa as Record<string, unknown>;
+        addUrlList(pao.url_list || pao.urlList || pao.src, true);
+      }
+    }
+
+    const dl = vObj.download_addr || vObj.downloadAddr;
+    if (dl && typeof dl === 'object') {
+      const dlo = dl as Record<string, unknown>;
+      addUrlList(dlo.url_list || dlo.urlList, false);
+    }
+  };
+
+  // 1) Direct non-blob <video> / <source> attributes
+  if (vid) {
+    for (const s of [
+      vid.currentSrc,
+      vid.src,
+      ...Array.from(vid.querySelectorAll('source')).map(
+        (x) => x.getAttribute('src') || x.src
+      ),
+    ]) {
+      if (s && !String(s).startsWith('blob:')) addUrl(s, true);
+    }
+  }
+
+  // 2) Walk active <video> ancestor DOM nodes -> xgplayer instances & React Fiber props!
+  const visitedObjs = new WeakSet<object>();
+  const scanPropsTree = (obj: unknown, depth: number) => {
+    if (!obj || typeof obj !== 'object' || depth > 7) return;
+    if (visitedObjs.has(obj as object)) return;
+    visitedObjs.add(obj as object);
+
+    if (Array.isArray(obj)) {
+      for (let i = 0; i < Math.min(obj.length, 25); i++) {
+        scanPropsTree(obj[i], depth + 1);
+      }
+      return;
+    }
+
+    const rec = obj as Record<string, unknown>;
+    // Skip DOM nodes & Window references
+    if (rec.nodeType || rec.window === rec) return;
+
+    const candId = String(rec.awemeId || rec.aweme_id || rec.vid || '');
+    if (!videoId && /^\d{8,}$/.test(candId)) {
+      videoId = candId;
+    }
+    if (!title && typeof rec.desc === 'string' && rec.desc.trim().length > 2) {
+      title = rec.desc.trim();
+    }
+
+    if (rec.playAddr || rec.play_addr || rec.bitRateList || rec.bit_rate) {
+      harvestVideoObject(rec);
+    }
+    if (rec.video && typeof rec.video === 'object') {
+      harvestVideoObject(rec.video as Record<string, unknown>);
+    }
+    if (rec.url && (typeof rec.url === 'string' || Array.isArray(rec.url))) {
+      if (typeof rec.url === 'string' && /douyinvod|aweme\/v1\/play|zjcdn/i.test(rec.url)) {
+        addUrl(rec.url, true);
+      } else if (Array.isArray(rec.url)) {
+        addUrlList(rec.url, true);
+      }
+    }
+
+    for (const k of Object.keys(rec)) {
+      if (
+        k.startsWith('_') ||
+        k === 'children' ||
+        k === 'return' ||
+        k === 'sibling' ||
+        k === 'stateNode' ||
+        k === 'alternate'
+      ) {
+        continue;
+      }
+      const child = rec[k];
+      if (child && typeof child === 'object') {
+        scanPropsTree(child, depth + 1);
+      }
+    }
+  };
+
+  let domNode: HTMLElement | null = vid as HTMLElement | null;
+  for (let lvl = 0; domNode && lvl < 18; lvl++) {
+    if (!videoId) {
+      const attrVid =
+        domNode.getAttribute?.('data-e2e-vid') ||
+        domNode.getAttribute?.('data-aweme-id') ||
+        '';
+      if (/^\d{8,}$/.test(attrVid)) videoId = attrVid;
+    }
+
+    const keys = Object.keys(domNode);
+    for (const k of keys) {
+      const anyNode = domNode as unknown as Record<string, unknown>;
+      if (k === 'player' || k === '_player' || k === '__player') {
+        const pl = anyNode[k] as Record<string, unknown> | undefined;
+        if (pl?.config) scanPropsTree(pl.config, 0);
+        if (pl?.src) addUrl(pl.src, true);
+      } else if (k.startsWith('__reactProps$')) {
+        scanPropsTree(anyNode[k], 0);
+      } else if (k.startsWith('__reactFiber$')) {
+        let fiber = anyNode[k] as Record<string, unknown> | undefined;
+        for (let fStep = 0; fiber && fStep < 32; fStep++) {
+          if (fiber.memoizedProps) scanPropsTree(fiber.memoizedProps, 0);
+          fiber = fiber.return as Record<string, unknown> | undefined;
+        }
+      }
+    }
+    domNode = domNode.parentElement;
+  }
+
+  // 3) Check preload XHR/fetch cache (window.__AFF_DOUYIN_MAP__)
+  const wAny = window as unknown as Record<string, any>;
+  if (wAny.__AFF_DOUYIN_MAP__) {
+    if (videoId && wAny.__AFF_DOUYIN_MAP__[videoId]) {
+      const entry = wAny.__AFF_DOUYIN_MAP__[videoId];
+      addUrlList(entry.urls, true);
+      if (!title && entry.desc) title = entry.desc;
+    } else if (!videoId && Array.isArray(wAny.__AFF_DOUYIN_LIST__) && wAny.__AFF_DOUYIN_LIST__[0]) {
+      const latest = wAny.__AFF_DOUYIN_LIST__[0];
+      addUrlList(latest.urls, false);
+    }
+  }
+
+  // 4) Scan SSR RENDER_DATA / __pace_f scripts for signed CDN MP4 URLs
+  if (h264Urls.length === 0) {
+    const scripts = Array.from(document.querySelectorAll('script'));
+    for (const sc of scripts) {
+      let rawTxt = sc.textContent || '';
+      if (!rawTxt || rawTxt.length < 80) continue;
+      if (sc.id === 'RENDER_DATA' || rawTxt.includes('%22play_addr%22') || rawTxt.includes('%22playAddr%22')) {
+        try {
+          rawTxt = decodeURIComponent(rawTxt);
+        } catch {
+          // keep raw
+        }
+      }
+      if (!/douyinvod|play_addr|playAddr|aweme\/v1\/play/i.test(rawTxt)) continue;
+      if (videoId && rawTxt.includes(videoId)) {
+        const idx = rawTxt.indexOf(videoId);
+        const windowSlice = rawTxt.slice(Math.max(0, idx - 4000), idx + 25000);
+        const unescaped = windowSlice
+          .replace(/\\u0026/g, '&')
+          .replace(/\\u002F/gi, '/')
+          .replace(/\\\//g, '/');
+        const matches =
+          unescaped.match(
+            /https?:\/\/[^"'\s\\<>]+(?:douyinvod\.com|zjcdn\.com|bytevcloudcdn\.com|amemv\.com|\/aweme\/v1\/play\/)[^"'\s\\<>]+/gi
+          ) || [];
+        for (const m of matches) addUrl(m, true);
+      }
+    }
+  }
+
+  // 5) Check performance resource entries loaded by the browser
+  try {
+    const perfEntries = performance.getEntriesByType('resource') as PerformanceResourceTiming[];
+    for (let i = perfEntries.length - 1; i >= 0; i--) {
+      const pUrl = perfEntries[i].name || '';
+      if (/douyinvod\.com|zjcdn\.com|bytevcloudcdn\.com|\/video\/tos\//i.test(pUrl)) {
+        const hasRange = /[?&](?:range|bytestart)=/i.test(pUrl);
+        addUrl(pUrl, !hasRange);
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  // Caption fallback from visible DOM
+  if (!title) {
+    let node: HTMLElement | null = vid as HTMLElement | null;
+    for (let i = 0; node && i < 10 && !title; i++) {
+      node = node.parentElement;
+      const cap = node?.querySelector(
+        '[data-e2e="video-desc"], [data-e2e="detail-video-info"] h1, h1'
+      ) as HTMLElement | null;
+      const t = cap?.innerText?.trim();
+      if (t && t.length > 2) title = t;
+    }
+  }
+  title = (title || document.title || 'Video Douyin').replace(/\s+/g, ' ').trim();
+
+  return {
+    sources: [...h264Urls, ...otherUrls],
+    pageUrl: url,
+    videoId,
+    title,
+    hasVideo: Boolean(vid) || h264Urls.length > 0 || otherUrls.length > 0,
+  };
+}
+
 export const DiscoveryScreen: React.FC<DiscoveryScreenProps> = ({
   onProjectCreated,
   onDouyinCaptured,
+  pendingDouyinUrl,
+  onClearPendingDouyinUrl,
 }) => {
   const isElectron = Boolean(window.electronAPI?.isElectron);
   const [platform, setPlatform] = useState<PlatformKey>('tiktok');
@@ -139,6 +430,18 @@ export const DiscoveryScreen: React.FC<DiscoveryScreenProps> = ({
       loadProducts(platform, keyword, accountMode);
     }
   }, [platform, tiktokPortal, accountMode, noAccountView]);
+
+  useEffect(() => {
+    if (pendingDouyinUrl) {
+      setPlatform('douyin');
+      setBrowserUrl(pendingDouyinUrl);
+      setAddressInput(pendingDouyinUrl);
+      setTimeout(() => {
+        webviewRef.current?.loadURL?.(pendingDouyinUrl);
+      }, 150);
+      onClearPendingDouyinUrl?.();
+    }
+  }, [pendingDouyinUrl]);
 
   // Listen to <webview> URL navigation changes so address bar always shows current page
   useEffect(() => {
@@ -230,72 +533,43 @@ export const DiscoveryScreen: React.FC<DiscoveryScreenProps> = ({
     setError(null);
     try {
       if (targetTab === 'douyin' || platform === 'douyin') {
-        // Douyin feed/search pages hold MANY <video> elements: pick the one actually
-        // playing (or the biggest one visible on screen), not simply the first in the DOM.
-        const dyData = await wv.executeJavaScript(`
-          (() => {
-            const vh = window.innerHeight, vw = window.innerWidth;
-            const visibleArea = (el) => {
-              const r = el.getBoundingClientRect();
-              const w = Math.max(0, Math.min(r.right, vw) - Math.max(r.left, 0));
-              const h = Math.max(0, Math.min(r.bottom, vh) - Math.max(r.top, 0));
-              return w * h;
-            };
-            const videos = Array.from(document.querySelectorAll('video'));
-            const scored = videos
-              .map((v) => ({ v, area: visibleArea(v), playing: !v.paused && !v.ended && v.readyState > 2 }))
-              .filter((x) => x.area > 0)
-              .sort((a, b) => (Number(b.playing) - Number(a.playing)) || (b.area - a.area));
-            const vid = scored[0]?.v || null;
-
-            const abs = (s) => {
-              if (!s) return '';
-              if (s.startsWith('//')) return location.protocol + s;
-              return s;
-            };
-            const sources = [];
-            if (vid) {
-              for (const s of [vid.currentSrc, vid.src, ...Array.from(vid.querySelectorAll('source')).map((x) => x.getAttribute('src') || x.src)]) {
-                const u = abs(s || '');
-                if (/^https?:/i.test(u) && !sources.includes(u)) sources.push(u);
-              }
-            }
-
-            const url = location.href;
-            const idMatch = url.match(/[?&](?:modal_id|vid)=(\\d{8,})/) || url.match(/\\/video\\/(\\d{8,})/);
-            const videoId = idMatch ? idMatch[1] : '';
-
-            // Caption text near the playing video (Douyin shows it under/over the player)
-            let title = '';
-            let node = vid;
-            for (let i = 0; node && i < 8 && !title; i++) {
-              node = node.parentElement;
-              const cap = node?.querySelector('[data-e2e="video-desc"], [data-e2e="detail-video-info"] h1, h1');
-              const t = cap?.innerText?.trim();
-              if (t && t.length > 2) title = t;
-            }
-            title = (title || document.title || 'Video Douyin').replace(/\\s+/g, ' ').trim();
-
-            return { sources, pageUrl: url, videoId, title, hasVideo: !!vid };
-          })();
-        `);
+        const dyData = await wv.executeJavaScript(
+          `(${extractDouyinStreamInPage.toString()})()`
+        );
 
         if (!dyData?.hasVideo) {
-          throw new Error('Chưa thấy video nào đang hiển thị. Hãy mở/bấm phát một video Douyin rồi thử lại.');
+          throw new Error(
+            'Chưa thấy video nào đang hiển thị. Hãy mở/bấm phát một video Douyin rồi thử lại.'
+          );
         }
 
         const title = (dyData.title || 'Video Douyin').slice(0, 100);
         const api = window.electronAPI;
-        let item = null;
+        let item: DouyinItem | null = null;
         const errors: string[] = [];
 
-        // 1) Download the exact stream the player is using, through the webview's session.
-        if (api?.fetchVideo) {
+        // 1) Preferred: Main Process session stream downloader (combines React Fiber/XHR muxed URLs + webRequest sniffer)
+        if (api?.saveDouyinStream) {
+          try {
+            item = await api.saveDouyinStream({
+              urls: dyData.sources || [],
+              pageUrl: dyData.pageUrl || '',
+              title,
+              videoId: dyData.videoId || '',
+            });
+          } catch (e: any) {
+            errors.push(e?.message || String(e));
+          }
+        } else if (api?.fetchVideo && Array.isArray(dyData.sources)) {
+          // Legacy fallback if Electron main process wasn't restarted yet
           for (const src of dyData.sources as string[]) {
             try {
               const bytes = await api.fetchVideo(src);
-              const safeName = title.replace(/[\\\\/:*?"<>|]/g, ' ').trim() || 'douyin_video';
-              const file = new File([new Uint8Array(bytes)], `${safeName}.mp4`, { type: 'video/mp4' });
+              const safeName =
+                title.replace(/[\\/:*?"<>|]/g, ' ').trim() || 'douyin_video';
+              const file = new File([new Uint8Array(bytes)], `${safeName}.mp4`, {
+                type: 'video/mp4',
+              });
               item = await studioApi.uploadDouyinFile(file, dyData.pageUrl);
               break;
             } catch (e: any) {
@@ -304,7 +578,7 @@ export const DiscoveryScreen: React.FC<DiscoveryScreenProps> = ({
           }
         }
 
-        // 2) Fallback: let the backend (yt-dlp) fetch the video page with the browser cookies.
+        // 2) Secondary fallback: backend downloader with exported session cookies
         if (!item) {
           const pageUrl = dyData.videoId
             ? `https://www.douyin.com/video/${dyData.videoId}`
@@ -315,11 +589,8 @@ export const DiscoveryScreen: React.FC<DiscoveryScreenProps> = ({
           } catch (e: any) {
             errors.push(e?.message || String(e));
             throw new Error(
-              'Không tải được video này. ' +
-                (dyData.videoId
-                  ? 'Hãy bấm vào video để mở riêng (địa chỉ có /video/ hoặc modal_id) rồi thử lại.'
-                  : 'Hãy bấm vào video để mở riêng rồi thử lại.') +
-                ' Chi tiết: ' + errors.join(' | ')
+              'Không bắt được luồng video đang phát. Hãy cho video chạy 1-2 giây (hoặc tắt rồi bật lại start_studio.ps1 để nạp bộ bắt luồng mới) rồi bấm lại! Chi tiết: ' +
+                errors.join(' | ')
             );
           }
         }

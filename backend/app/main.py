@@ -26,6 +26,8 @@ from app.models import (
     DouyinDownloadRequest,
     DouyinEditRequest,
     DouyinItem,
+    DouyinSubtitlesPayload,
+    DouyinTranscribeRequest,
     GenerateScriptRequest,
     GenerateVoiceRequest,
     ParseProductUrlRequest,
@@ -49,6 +51,11 @@ from app.project_service import (
     update_project_code,
 )
 from app.tts_service import synthesize_voice_with_timings
+from app.vietsub_service import (
+    load_subtitles,
+    save_subtitles,
+    transcribe_and_translate_douyin,
+)
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("affiliate-video-studio")
@@ -261,3 +268,44 @@ async def api_transform_douyin(req: DouyinEditRequest):
     except Exception as exc:
         logger.exception("Douyin FFmpeg transform failed")
         raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.get("/api/douyin/{video_id}/subtitles")
+async def api_get_douyin_subtitles(video_id: str):
+    segs = load_subtitles(video_id)
+    srt_url = (
+        f"{BACKEND_BASE}/workspace/douyin/{video_id}/vietsub.srt"
+        if segs
+        else None
+    )
+    return {"video_id": video_id, "segments": segs, "srt_url": srt_url}
+
+
+@app.put("/api/douyin/{video_id}/subtitles")
+async def api_put_douyin_subtitles(video_id: str, payload: DouyinSubtitlesPayload):
+    saved = save_subtitles(video_id, payload.segments)
+    return {
+        "video_id": video_id,
+        "segments": saved,
+        "srt_url": f"{BACKEND_BASE}/workspace/douyin/{video_id}/vietsub.srt",
+    }
+
+
+@app.post("/api/douyin/transcribe")
+async def api_transcribe_douyin(req: DouyinTranscribeRequest):
+    try:
+        segs = await transcribe_and_translate_douyin(
+            video_id=req.video_id,
+            trim_start_sec=req.trim_start_sec,
+            max_duration_sec=req.max_duration_sec,
+            model_size=req.model_size,
+            source_lang=req.source_lang,
+        )
+        return {
+            "video_id": req.video_id,
+            "segments": segs,
+            "srt_url": f"{BACKEND_BASE}/workspace/douyin/{req.video_id}/vietsub.srt",
+        }
+    except Exception as exc:
+        logger.exception("Douyin Vietsub transcription failed")
+        raise HTTPException(status_code=500, detail=f"Lỗi tách lời & dịch Vietsub: {exc}")
