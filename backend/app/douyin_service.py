@@ -17,6 +17,7 @@ from app.models import DouyinEditRequest, DouyinItem
 from app.tts_service import synthesize_voice_with_timings
 from app.vietsub_service import (
     build_synced_vietsub_dub_wav,
+    get_sub_zone_path,
     get_subtitles_path,
     load_subtitles,
     write_vietsub_ass_for_render,
@@ -307,7 +308,16 @@ async def transform_douyin_video(req: DouyinEditRequest) -> DouyinItem:
     if not raw_mp4.exists():
         raise ValueError("File video gốc không tồn tại trên ổ cứng.")
 
-    dur, _, _, has_orig_audio = _probe_video(raw_mp4)
+    dur, orig_w, orig_h, has_orig_audio = _probe_video(raw_mp4)
+    if orig_w <= 0 or orig_h <= 0:
+        orig_w = item.width if item.width > 0 else 720
+        orig_h = item.height if item.height > 0 else 1280
+
+    # Deterministic even working resolution (max width 1080) so pixel-accurate delogo/blur matches raw preview 1:1
+    scale_r = min(1.0, 1080.0 / max(2, orig_w))
+    fw = max(64, (int(round(orig_w * scale_r)) // 2) * 2)
+    fh = max(64, (int(round(orig_h * scale_r)) // 2) * 2)
+
     start_s = max(0.0, min(req.trim_start_sec, max(0.0, dur - 1.0)))
     keep_dur = max(1.0, dur - start_s - max(0.0, req.trim_end_sec)) if dur > 1.5 else max(1.0, dur)
     if req.max_duration_sec and req.max_duration_sec > 0.5:
@@ -315,6 +325,31 @@ async def transform_douyin_video(req: DouyinEditRequest) -> DouyinItem:
 
     speed = max(0.85, min(1.30, req.speed_factor))
     zoom = max(100.0, min(130.0, req.zoom_percent)) / 100.0
+
+    # Persist user's chosen Chinese subtitle erase zones for this video
+    try:
+        get_sub_zone_path(item.video_id).write_text(
+            json.dumps(
+                {
+                    "y_pct": round(req.cn_zone_y_pct, 1),
+                    "h_pct": round(req.cn_zone_h_pct, 1),
+                    "w_pct": round(req.cn_zone_w_pct, 1),
+                    "erase_cn_sub": req.erase_cn_sub,
+                    "erase_mode": req.erase_mode,
+                    "vietsub_lock_to_cn_zone": req.vietsub_lock_to_cn_zone,
+                    "erase_top_cn_zone": req.erase_top_cn_zone,
+                    "top_zone_y_pct": round(req.top_zone_y_pct, 1),
+                    "top_zone_h_pct": round(req.top_zone_h_pct, 1),
+                    "top_zone_w_pct": round(req.top_zone_w_pct, 1),
+                    "detected": True,
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
 
     # Load saved Vietsub segments if burning hardsub or generating synced Vietnamese dubbing
     segments = load_subtitles(item.video_id) if (req.burn_vietsub or req.dub_with_vietsub) else []
@@ -340,6 +375,18 @@ async def transform_douyin_video(req: DouyinEditRequest) -> DouyinItem:
         )
         tts_audio_path = tts_mp3
 
+    # Compute exact Y center on the final 1080x1920 canvas corresponding to the erased Chinese subtitle zone
+    target_center_y_px: Optional[int] = None
+    if req.vietsub_lock_to_cn_zone:
+        cy_norm = (req.cn_zone_y_pct + req.cn_zone_h_pct * 0.5) / 100.0
+        cy_after_zoom = max(0.04, min(0.96, 0.5 + (cy_norm - 0.5) * zoom))
+        box_max_w = 1020.0 if req.canvas_blur_9_16 else 1080.0
+        box_max_h = 1760.0 if req.canvas_blur_9_16 else 1920.0
+        fit_scale = min(box_max_w / fw, box_max_h / fh)
+        fg_h_on_canvas = fh * fit_scale
+        fg_top_on_canvas = (1920.0 - fg_h_on_canvas) * 0.5
+        target_center_y_px = int(round(fg_top_on_canvas + cy_after_zoom * fg_h_on_canvas))
+
     # Prepare .ass hardsub file inside vdir (relative filename avoids Windows drive-colon FFmpeg escaping issues!)
     ass_filename = "_render_vietsub.ass"
     ass_path = vdir / ass_filename
@@ -355,37 +402,81 @@ async def transform_douyin_video(req: DouyinEditRequest) -> DouyinItem:
             color_mode=req.vietsub_color,
             font_size=req.vietsub_font_size,
             margin_v=req.vietsub_margin_v,
+            target_center_y_px=target_center_y_px,
         )
 
-    # Normalize frame rate to 30fps and cap working width to 1280px BEFORE heavy pixel filters
-    fg_filters: List[str] = ["fps=30", "scale='min(1280,iw)':-2"]
+    def _make_clamped_rect(y_pct: float, h_pct: float, w_pct: float) -> tuple[int, int, int, int]:
+        wp = max(20.0, min(98.0, w_pct)) / 100.0
+        hp = max(3.5, min(42.0, h_pct)) / 100.0
+        yp = max(0.5, min(96.0, y_pct)) / 100.0
+        rw = int(round(fw * wp))
+        rx = int(round((fw - rw) * 0.5))
+        ry = int(round(fh * yp))
+        rh = int(round(fh * hp))
+        # Keep >= 4px margin from frame borders and even integers for FFmpeg delogo + yuv420p crop/overlay
+        rx = max(4, min(fw - 20, (rx // 2) * 2))
+        ry = max(4, min(fh - 20, (ry // 2) * 2))
+        rw = max(16, min(fw - rx - 4, (rw // 2) * 2))
+        rh = max(12, min(fh - ry - 4, (rh // 2) * 2))
+        return rx, ry, rw, rh
+
+    erase_rects: List[tuple[int, int, int, int]] = []
+    if req.erase_cn_sub:
+        erase_rects.append(_make_clamped_rect(req.cn_zone_y_pct, req.cn_zone_h_pct, req.cn_zone_w_pct))
+    if req.erase_top_cn_zone:
+        erase_rects.append(_make_clamped_rect(req.top_zone_y_pct, req.top_zone_h_pct, req.top_zone_w_pct))
+
+    post_filters: List[str] = []
     if req.mirror_horizontal:
-        fg_filters.append("hflip")
+        post_filters.append("hflip")
     if zoom > 1.001:
-        fg_filters.append(
+        post_filters.append(
             f"scale=trunc(iw*{zoom:.3f}/2)*2:trunc(ih*{zoom:.3f}/2)*2,"
             f"crop=trunc(iw/{zoom:.3f}/2)*2:trunc(ih/{zoom:.3f}/2)*2"
         )
     if req.color_boost:
-        fg_filters.append("eq=contrast=1.05:saturation=1.08:brightness=0.01")
+        post_filters.append("eq=contrast=1.05:saturation=1.08:brightness=0.01")
     if abs(speed - 1.0) > 0.005:
-        fg_filters.append(f"setpts=PTS/{speed:.4f}")
+        post_filters.append(f"setpts=PTS/{speed:.4f}")
 
-    # Optional bottom subtitle cover bar (to mask hardcoded Chinese subs cleanly)
+    # Legacy optional bottom cover bar
     mask_pct = max(0.0, min(28.0, req.bottom_Mask_height_pct))
     if mask_pct > 0.5:
         frac = round(mask_pct / 100.0, 3)
-        fg_filters.append(
+        post_filters.append(
             f"drawbox=x=0:y=ih*(1-{frac}-0.05):w=iw:h=ih*{frac}:color=black@0.78:t=fill"
         )
 
-    fg_chain = ",".join(fg_filters)
+    # Build source + Chinese subtitle erase chain BEFORE hflip/zoom/canvas so zone % matches raw video 1:1
+    if erase_rects and req.erase_mode == "inpaint_blur":
+        delogo_part = ",".join(f"delogo=x={rx}:y={ry}:w={rw}:h={rh}" for rx, ry, rw, rh in erase_rects)
+        stages = [f"[0:v]fps=30,scale={fw}:{fh},{delogo_part}[er0]"]
+        for idx, (rx, ry, rw, rh) in enumerate(erase_rects):
+            stages.append(f"[er{idx}]split=2[eb{idx}][ep{idx}]")
+            stages.append(
+                f"[ep{idx}]crop={rw}:{rh}:{rx}:{ry},gblur=sigma=10,eq=brightness=-0.05[eg{idx}]"
+            )
+            stages.append(f"[eb{idx}][eg{idx}]overlay={rx}:{ry}[er{idx + 1}]")
+        post_chain = ",".join(post_filters) if post_filters else "null"
+        fg_prefix = ";".join(stages) + f";[er{len(erase_rects)}]{post_chain}"
+    else:
+        lead_filters: List[str] = ["fps=30", f"scale={fw}:{fh}"]
+        if erase_rects:
+            if req.erase_mode == "solid_box":
+                for rx, ry, rw, rh in erase_rects:
+                    lead_filters.append(f"drawbox=x={rx}:y={ry}:w={rw}:h={rh}:color=black@0.90:t=fill")
+            else:
+                for rx, ry, rw, rh in erase_rects:
+                    lead_filters.append(f"delogo=x={rx}:y={ry}:w={rw}:h={rh}")
+        lead_filters.extend(post_filters)
+        fg_prefix = f"[0:v]{','.join(lead_filters)}"
+
     ass_tail = f",ass={ass_filename}" if has_ass else ""
 
     if req.canvas_blur_9_16:
         # Fast-blur technique: blur at 90x160 then bicubic-upscale to 1080x1920 (~100x faster than 1080x1920 boxblur!)
         v_complex = (
-            f"[0:v]{fg_chain},split=2[fg_raw][bg_raw];"
+            f"{fg_prefix},split=2[fg_raw][bg_raw];"
             f"[bg_raw]scale=90:160:force_original_aspect_ratio=increase,"
             f"crop=90:160,boxblur=5:2,eq=brightness=-0.12,scale=1080:1920:flags=bicubic[bg];"
             f"[fg_raw]scale=1020:1760:force_original_aspect_ratio=decrease[fg];"
@@ -393,7 +484,7 @@ async def transform_douyin_video(req: DouyinEditRequest) -> DouyinItem:
         )
     else:
         v_complex = (
-            f"[0:v]{fg_chain},scale=1080:1920:force_original_aspect_ratio=decrease,"
+            f"{fg_prefix},scale=1080:1920:force_original_aspect_ratio=decrease,"
             f"pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black{ass_tail},format=yuv420p[vout]"
         )
 

@@ -340,7 +340,238 @@ async def transcribe_and_translate_douyin(
     for seg, vi in zip(segments, vi_lines):
         seg.text_vi = vi or seg.text_origin
 
-    return save_subtitles(video_id, segments)
+    saved = save_subtitles(video_id, segments)
+    # Auto-detect hardcoded Chinese subtitle band right after transcription so UI locks onto it immediately
+    try:
+        await detect_chinese_subtitle_zone(
+            video_id=video_id,
+            segments=saved,
+            trim_start_sec=trim_start_sec,
+            max_duration_sec=max_duration_sec,
+        )
+    except Exception:
+        pass
+    return saved
+
+
+def get_sub_zone_path(video_id: str) -> Path:
+    return DOUYIN_DIR / video_id / "sub_zone.json"
+
+
+def load_saved_sub_zone(video_id: str) -> Optional[Dict[str, object]]:
+    p = get_sub_zone_path(video_id)
+    if not p.exists():
+        return None
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def _detect_cn_sub_zone_sync(
+    raw_mp4: Path, sample_times: List[float]
+) -> Dict[str, object]:
+    """
+    Fast multi-frame edge + temporal-variation detector for hardcoded Douyin Chinese subtitles.
+    Scans 180x320 grayscale frames at speech midpoints to locate the exact vertical & horizontal band
+    where high-contrast dialogue characters appear and change between spoken lines.
+    """
+    w_s, h_s = 180, 320
+    frame_bytes = w_s * h_s
+    frames: List[bytes] = []
+
+    for t in sample_times[:8]:
+        try:
+            proc = subprocess.run(
+                [
+                    "ffmpeg",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-ss",
+                    f"{max(0.0, t):.2f}",
+                    "-i",
+                    str(raw_mp4),
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    f"scale={w_s}:{h_s},format=gray",
+                    "-f",
+                    "rawvideo",
+                    "pipe:1",
+                ],
+                capture_output=True,
+                timeout=10,
+            )
+            if proc.returncode == 0 and len(proc.stdout) >= frame_bytes:
+                frames.append(proc.stdout[:frame_bytes])
+        except Exception:
+            pass
+
+    default_zone: Dict[str, object] = {
+        "y_pct": 75.0,
+        "h_pct": 12.0,
+        "w_pct": 90.0,
+        "detected": False,
+    }
+    if len(frames) < 2:
+        return default_zone
+
+    # Dialogue subtitles on Douyin almost always sit within y = 40%..93% and central x = 10%..90%
+    y_min = int(h_s * 0.40)
+    y_max = int(h_s * 0.93)
+    x_min = int(w_s * 0.10)
+    x_max = int(w_s * 0.90)
+
+    row_scores = [0.0] * h_s
+    col_hits = [0.0] * w_s
+
+    for f_idx, fr in enumerate(frames):
+        prev_fr = frames[f_idx - 1] if f_idx > 0 else frames[-1]
+        for y in range(y_min, y_max):
+            base = y * w_s
+            score_y = 0.0
+            for x in range(x_min, x_max - 1):
+                p0 = fr[base + x]
+                p1 = fr[base + x + 1]
+                edge = abs(p1 - p0)
+                if edge < 34:
+                    continue
+                # Subtitles have bright white/yellow strokes (>=175) or dark black outline (<=75)
+                has_hi_contrast = (p0 >= 175 or p1 >= 175) or (p0 <= 75 or p1 <= 75)
+                if not has_hi_contrast:
+                    continue
+                # Changing dialogue strokes vary across speech frames much more than static logos/clothes
+                tdiff = abs(p0 - prev_fr[base + x])
+                weight = 1.0 + (1.6 if tdiff >= 26 else 0.0)
+                score_y += edge * weight
+            row_scores[y] += score_y
+
+    # Smooth row_scores over +/- 4 rows (~2.5% height)
+    smoothed = [0.0] * h_s
+    for y in range(y_min, y_max):
+        lo = max(y_min, y - 4)
+        hi = min(y_max - 1, y + 4)
+        smoothed[y] = sum(row_scores[lo : hi + 1]) / max(1, hi - lo + 1)
+
+    best_y = max(range(y_min, y_max), key=lambda r: smoothed[r])
+    peak = smoothed[best_y]
+    avg_bg = (sum(smoothed[y_min:y_max]) / max(1, y_max - y_min)) or 1.0
+
+    # Require noticeable text-edge concentration compared to average scene background
+    if peak < 900.0 or peak < avg_bg * 1.45:
+        return default_zone
+
+    thresh = max(avg_bg * 1.15, peak * 0.30)
+    top_r = best_y
+    while top_r > y_min and smoothed[top_r - 1] >= thresh and (best_y - top_r) < int(h_s * 0.11):
+        top_r -= 1
+    bot_r = best_y
+    while bot_r < y_max - 1 and smoothed[bot_r + 1] >= thresh and (bot_r - best_y) < int(h_s * 0.11):
+        bot_r += 1
+
+    # Measure horizontal spread inside detected band [top_r..bot_r]
+    for fr in frames:
+        for y in range(top_r, bot_r + 1):
+            base = y * w_s
+            for x in range(int(w_s * 0.04), int(w_s * 0.96) - 1):
+                if abs(fr[base + x + 1] - fr[base + x]) >= 40:
+                    col_hits[x] += 1.0
+
+    col_peak = max(col_hits) if col_hits else 0.0
+    if col_peak > 0:
+        active_xs = [x for x, v in enumerate(col_hits) if v >= col_peak * 0.18]
+        if active_xs:
+            max_half_span = max(abs(x - (w_s / 2.0)) for x in active_xs) / w_s
+            w_pct = round(min(96.0, max(84.0, max_half_span * 200.0 + 10.0)), 1)
+        else:
+            w_pct = 90.0
+    else:
+        w_pct = 90.0
+
+    # Add generous top/bottom padding (+3.2% each side, min 11.5% height) so ascenders/punctuation vanish 100%
+    raw_y_pct = (top_r / h_s) * 100.0 - 3.2
+    raw_bot_pct = ((bot_r + 1) / h_s) * 100.0 + 3.4
+    h_pct = round(min(26.0, max(11.5, raw_bot_pct - raw_y_pct)), 1)
+    center_pct = ((top_r + bot_r + 1) / (2.0 * h_s)) * 100.0
+    y_pct = round(max(32.0, min(96.0 - h_pct, center_pct - h_pct / 2.0)), 1)
+
+    return {
+        "y_pct": y_pct,
+        "h_pct": h_pct,
+        "w_pct": w_pct,
+        "detected": True,
+    }
+
+
+async def detect_chinese_subtitle_zone(
+    video_id: str,
+    segments: Optional[List[SubtitleSegment]] = None,
+    trim_start_sec: float = 0.0,
+    max_duration_sec: float = 0.0,
+) -> Dict[str, object]:
+    vdir = DOUYIN_DIR / video_id
+    raw_mp4 = vdir / "raw.mp4"
+    if not raw_mp4.exists():
+        raise ValueError("Không tìm thấy video gốc để dò vùng phụ đề.")
+
+    segs = segments if segments is not None else load_subtitles(video_id)
+    sample_times: List[float] = []
+    end_limit = (trim_start_sec + max_duration_sec) if max_duration_sec > 0.5 else 1e9
+
+    valid_segs = [
+        s for s in segs if s.end_sec > trim_start_sec and s.start_sec < end_limit
+    ]
+    if valid_segs:
+        step = max(1, len(valid_segs) // 8)
+        picked = valid_segs[::step][:8]
+        sample_times = [round((s.start_sec + s.end_sec) * 0.5, 2) for s in picked]
+    else:
+        span = max_duration_sec if max_duration_sec > 1.0 else 14.0
+        sample_times = [round(trim_start_sec + span * (i + 1) / 8.0, 2) for i in range(7)]
+
+    zone = await asyncio.to_thread(_detect_cn_sub_zone_sync, raw_mp4, sample_times)
+    try:
+        get_sub_zone_path(video_id).write_text(
+            json.dumps(zone, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
+    return zone
+
+
+def _wrap_balanced_vi_text(text: str, font_size: int) -> str:
+    """Wrap Vietnamese dialogue into balanced lines so \pos() subtitles never overflow 1080px width."""
+    if "\n" in text:
+        return "\\N".join(part.strip() for part in text.splitlines() if part.strip())
+    max_chars = max(22, int(920 / max(16.0, font_size * 0.52)))
+    words = text.split()
+    if len(text) <= max_chars or len(words) <= 3:
+        return text
+
+    # Split into 2 balanced lines (or 3 if ultra-long)
+    num_lines = 2 if len(text) <= max_chars * 2 else 3
+    target_len = len(text) / num_lines
+    lines: List[str] = []
+    cur_words: List[str] = []
+    cur_len = 0
+    for w in words:
+        added = len(w) + (1 if cur_words else 0)
+        if (
+            cur_words
+            and len(lines) < num_lines - 1
+            and (cur_len + added > max_chars or abs((cur_len + added) - target_len) > abs(cur_len - target_len) and cur_len >= target_len * 0.72)
+        ):
+            lines.append(" ".join(cur_words))
+            cur_words = [w]
+            cur_len = len(w)
+        else:
+            cur_words.append(w)
+            cur_len += added
+    if cur_words:
+        lines.append(" ".join(cur_words))
+    return "\\N".join(lines)
 
 
 def write_vietsub_ass_for_render(
@@ -349,13 +580,16 @@ def write_vietsub_ass_for_render(
     trim_start_sec: float,
     keep_dur_sec: float,
     speed_factor: float,
-    style_mode: str = "box",
+    style_mode: str = "outline",
     color_mode: str = "yellow",
     font_size: int = 46,
     margin_v: int = 250,
+    target_center_y_px: Optional[int] = None,
 ) -> bool:
     """
     Build a 1080x1920 .ass subtitle file shifted by trim_start_sec and scaled by speed_factor.
+    When target_center_y_px is specified, places each Vietnamese line dead-center vertically
+    at that exact Y pixel (matching the erased Chinese subtitle band).
     Returns True if at least 1 dialogue line was written.
     """
     end_limit = trim_start_sec + keep_dur_sec
@@ -364,22 +598,25 @@ def write_vietsub_ass_for_render(
     # ASS color format: &HAABBGGRR
     primary_color = "&H0035E1FF" if color_mode == "yellow" else "&H00FFFFFF"
     fsize = max(28, min(76, int(font_size)))
-    mv = max(60, min(800, int(margin_v)))
+    mv = max(60, min(1600, int(margin_v)))
 
     if style_mode == "box":
-        # BorderStyle=3 draws a clean semi-transparent dark box behind text (covers hardcoded Chinese subs!)
+        # BorderStyle=3 draws a clean dark box behind text (~90% opaque)
         border_style = 3
-        outline_color = "&H30000000"  # ~81% opaque black box
-        back_color = "&H30000000"
+        outline_color = "&H1A000000"
+        back_color = "&H1A000000"
         outline_w = 16
         shadow_w = 0
     else:
-        # BorderStyle=1 draws bold black stroke + soft drop shadow
+        # BorderStyle=1 draws bold black stroke + soft drop shadow (clean cinema look over erased background)
         border_style = 1
         outline_color = "&H00000000"
         back_color = "&H70000000"
-        outline_w = 4
+        outline_w = 5
         shadow_w = 2
+
+    alignment = 5 if target_center_y_px is not None else 2
+    clamped_y = max(80, min(1840, int(target_center_y_px))) if target_center_y_px is not None else None
 
     header = f"""[Script Info]
 ScriptType: v4.00+
@@ -390,7 +627,7 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,Arial,{fsize},{primary_color},&H000000FF,{outline_color},{back_color},-1,0,0,0,100,100,0,0,{border_style},{outline_w},{shadow_w},2,64,64,{mv},1
+Style: Default,Arial,{fsize},{primary_color},&H000000FF,{outline_color},{back_color},-1,0,0,0,100,100,0,0,{border_style},{outline_w},{shadow_w},{alignment},64,64,{mv},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -405,9 +642,11 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             continue
         rel_start = max(0.0, (seg.start_sec - trim_start_sec) / speed)
         rel_end = max(rel_start + 0.25, (min(seg.end_sec, end_limit) - trim_start_sec) / speed)
-        safe_txt = txt.replace("\\", "").replace("{", "(").replace("}", ")").replace("\n", "\\N")
+        clean_raw = txt.replace("\\", "").replace("{", "(").replace("}", ")")
+        wrapped_txt = _wrap_balanced_vi_text(clean_raw, fsize)
+        pos_tag = f"{{\\an5\\pos(540,{clamped_y})}}" if clamped_y is not None else ""
         events.append(
-            f"Dialogue: 0,{_format_ass_time(rel_start)},{_format_ass_time(rel_end)},Default,,0,0,0,,{safe_txt}"
+            f"Dialogue: 0,{_format_ass_time(rel_start)},{_format_ass_time(rel_end)},Default,,0,0,0,,{pos_tag}{wrapped_txt}"
         )
 
     if not events:

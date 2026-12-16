@@ -52,6 +52,8 @@ from app.project_service import (
 )
 from app.tts_service import synthesize_voice_with_timings
 from app.vietsub_service import (
+    detect_chinese_subtitle_zone,
+    load_saved_sub_zone,
     load_subtitles,
     save_subtitles,
     transcribe_and_translate_douyin,
@@ -278,7 +280,26 @@ async def api_get_douyin_subtitles(video_id: str):
         if segs
         else None
     )
-    return {"video_id": video_id, "segments": segs, "srt_url": srt_url}
+    return {
+        "video_id": video_id,
+        "segments": segs,
+        "srt_url": srt_url,
+        "sub_zone": load_saved_sub_zone(video_id),
+    }
+
+
+@app.post("/api/douyin/{video_id}/detect-sub-zone")
+async def api_detect_douyin_sub_zone(video_id: str, trim_start_sec: float = 0.0, max_duration_sec: float = 0.0):
+    try:
+        zone = await detect_chinese_subtitle_zone(
+            video_id=video_id,
+            trim_start_sec=trim_start_sec,
+            max_duration_sec=max_duration_sec,
+        )
+        return {"video_id": video_id, "sub_zone": zone}
+    except Exception as exc:
+        logger.exception("Detect Chinese subtitle zone failed")
+        raise HTTPException(status_code=500, detail=f"Lỗi tự dò vùng chữ Trung: {exc}")
 
 
 @app.put("/api/douyin/{video_id}/subtitles")
@@ -288,6 +309,7 @@ async def api_put_douyin_subtitles(video_id: str, payload: DouyinSubtitlesPayloa
         "video_id": video_id,
         "segments": saved,
         "srt_url": f"{BACKEND_BASE}/workspace/douyin/{video_id}/vietsub.srt",
+        "sub_zone": load_saved_sub_zone(video_id),
     }
 
 
@@ -305,6 +327,7 @@ async def api_transcribe_douyin(req: DouyinTranscribeRequest):
             "video_id": req.video_id,
             "segments": segs,
             "srt_url": f"{BACKEND_BASE}/workspace/douyin/{req.video_id}/vietsub.srt",
+            "sub_zone": load_saved_sub_zone(req.video_id),
         }
     except Exception as exc:
         logger.exception("Douyin Vietsub transcription failed")

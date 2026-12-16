@@ -15,7 +15,7 @@ if (-not (Test-Path $pythonExe)) {
 }
 
 Write-Host "[1/2] Starting Python FastAPI Backend on http://127.0.0.1:8765 ..." -ForegroundColor Green
-$backendProc = Start-Process -FilePath $pythonExe -ArgumentList "-m uvicorn app.main:app --host 127.0.0.1 --port 8765" -WorkingDirectory "$PSScriptRoot\backend" -PassThru
+$backendProc = Start-Process -FilePath $pythonExe -ArgumentList "-m uvicorn app.main:app --host 127.0.0.1 --port 8765 --reload" -WorkingDirectory "$PSScriptRoot\backend" -PassThru
 
 try {
     Start-Sleep -Seconds 2

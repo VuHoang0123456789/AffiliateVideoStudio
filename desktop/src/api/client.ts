@@ -49,10 +49,25 @@ export interface SubtitleSegment {
   text_vi: string;
 }
 
+export interface ChineseSubZone {
+  y_pct: number;
+  h_pct: number;
+  w_pct: number;
+  detected?: boolean;
+  erase_cn_sub?: boolean;
+  erase_mode?: 'inpaint_blur' | 'delogo' | 'solid_box';
+  vietsub_lock_to_cn_zone?: boolean;
+  erase_top_cn_zone?: boolean;
+  top_zone_y_pct?: number;
+  top_zone_h_pct?: number;
+  top_zone_w_pct?: number;
+}
+
 export interface DouyinSubtitlesResponse {
   video_id: string;
   segments: SubtitleSegment[];
   srt_url?: string | null;
+  sub_zone?: ChineseSubZone | null;
 }
 
 export interface DouyinItem {
@@ -90,6 +105,16 @@ export interface DouyinEditRequest {
   vietsub_color?: string;
   vietsub_font_size?: number;
   vietsub_margin_v?: number;
+  erase_cn_sub?: boolean;
+  erase_mode?: 'inpaint_blur' | 'delogo' | 'solid_box';
+  cn_zone_y_pct?: number;
+  cn_zone_h_pct?: number;
+  cn_zone_w_pct?: number;
+  vietsub_lock_to_cn_zone?: boolean;
+  erase_top_cn_zone?: boolean;
+  top_zone_y_pct?: number;
+  top_zone_h_pct?: number;
+  top_zone_w_pct?: number;
   dub_with_vietsub?: boolean;
   original_bgm_volume?: number;
 }
@@ -232,4 +257,13 @@ export const studioApi = {
       method: 'POST',
       body: JSON.stringify(params),
     }),
+  detectDouyinSubZone: (
+    videoId: string,
+    trimStartSec = 0,
+    maxDurationSec = 0
+  ) =>
+    apiFetch<{ video_id: string; sub_zone: ChineseSubZone }>(
+      `/api/douyin/${videoId}/detect-sub-zone?trim_start_sec=${trimStartSec}&max_duration_sec=${maxDurationSec}`,
+      { method: 'POST' }
+    ),
 };

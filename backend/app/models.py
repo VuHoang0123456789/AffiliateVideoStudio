@@ -150,9 +150,20 @@ class DouyinEditRequest(BaseModel):
     strip_metadata: bool = True
     # Vietsub & Synced Dubbing options
     burn_vietsub: bool = False
-    vietsub_style: str = "box"      # "box" (hộp đen mờ đè sub Trung) | "outline" (viền đen nổi)
+    vietsub_style: str = "outline"  # "outline" (viền đen nổi) | "box" (hộp đen mờ)
     vietsub_color: str = "yellow"   # "yellow" | "white"
     vietsub_font_size: int = 46     # 34 - 68 (on 1080x1920)
-    vietsub_margin_v: int = 250     # 100 - 650 (px from bottom on 1920h)
+    vietsub_margin_v: int = 250     # 100 - 800 (px from bottom on 1920h, used when not locked to erase zone)
+    # Hardcoded Chinese text eraser & exact Vietsub replacement positioning
+    erase_cn_sub: bool = True
+    erase_mode: str = "inpaint_blur"  # "inpaint_blur" | "delogo" | "solid_box"
+    cn_zone_y_pct: float = 75.0       # % from top of source video frame (0 - 94)
+    cn_zone_h_pct: float = 12.0       # % height of source video frame (4 - 36)
+    cn_zone_w_pct: float = 90.0       # % width centered on source video frame (30 - 100)
+    vietsub_lock_to_cn_zone: bool = True
+    erase_top_cn_zone: bool = False   # Optional second eraser for top hardcoded Chinese title banners
+    top_zone_y_pct: float = 12.0
+    top_zone_h_pct: float = 10.0
+    top_zone_w_pct: float = 88.0
     dub_with_vietsub: bool = False  # Thuyết minh giọng Việt khớp theo từng câu Vietsub
     original_bgm_volume: float = 0.16  # Âm lượng tiếng nền gốc giữ lại khi thuyết minh (0.0 - 0.5)
